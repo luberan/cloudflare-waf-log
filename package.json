@@ -23,7 +23,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261125.1",
     "@playwright/test": "^1.65.1",
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "chart.js": "^4.6.2",
     "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
