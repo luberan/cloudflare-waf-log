@@ -21,14 +21,14 @@
     "check:ci": "npm run check && npm run test:browser && npm run deploy:dry-run && npm audit --audit-level=high"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261127.1",
+    "@cloudflare/workers-types": "^5.20261128.1",
     "@playwright/test": "^1.65.1",
     "@types/node": "^26.6.11",
     "chart.js": "^4.6.2",
     "jsdom": "^31.0.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.168.0"
+    "wrangler": "^4.169.0"
   },
   "overrides": {
     "esbuild": "^0.28.1",
