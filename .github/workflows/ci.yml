@@ -34,15 +34,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - name: Install locked dependencies
-        run: npm ci
+        run: npm ci --no-audit
       - name: Typecheck and run tests
         run: npm run check
       - name: Build Worker without deploying
         if: matrix.node == 22
         run: npm run deploy:dry-run
-      - name: Audit dependencies (high and critical)
-        if: matrix.node == 22
-        run: npm audit --audit-level=high
 
   browser:
     name: Browser smoke tests
@@ -56,7 +53,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: npm ci
+      - run: npm ci --no-audit
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
       - run: npm run test:browser
@@ -69,6 +66,19 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 7
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm run check:audit
 
   dependency-review:
     name: Dependency review
@@ -87,7 +97,7 @@ jobs:
 
   check:
     if: always()
-    needs: [test, browser, dependency-review]
+    needs: [test, browser, audit, dependency-review]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -95,11 +105,12 @@ jobs:
         env:
           TEST_RESULT: ${{ needs.test.result }}
           BROWSER_RESULT: ${{ needs.browser.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
           DEPENDENCY_REVIEW_RESULT: ${{ needs.dependency-review.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [[ "$TEST_RESULT" != success || "$BROWSER_RESULT" != success ]]; then
-            echo "::error::Tests: $TEST_RESULT; browser: $BROWSER_RESULT"
+          if [[ "$TEST_RESULT" != success || "$BROWSER_RESULT" != success || "$AUDIT_RESULT" != success ]]; then
+            echo "::error::Tests: $TEST_RESULT; browser: $BROWSER_RESULT; dependency audit: $AUDIT_RESULT"
             exit 1
           fi
           if [[ "$EVENT_NAME" == pull_request && "$DEPENDENCY_REVIEW_RESULT" != success ]]; then

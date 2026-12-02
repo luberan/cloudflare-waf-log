@@ -67,12 +67,14 @@ npm run check:ci
 
 Install Chromium once after `npm ci`, and again after updating Playwright.
 This runs `npm run check`, `npm run test:browser`, `npm run deploy:dry-run`, and
-`npm audit --audit-level=high`. On Linux, use `npx playwright install --with-deps chromium`
+`npm run check:audit`. On Linux, use `npx playwright install --with-deps chromium`
 if browser system libraries are missing.
 Browser smoke tests use synthetic API responses and the real vendored Chart.js in Chromium.
 They do not start a development server, contact Cloudflare, or use account tokens.
-The audit includes development tools because they execute during development and deployment.
-It can fail on a newly disclosed dependency vulnerability even when all tests pass.
+The separate, required Dependency audit job checks `package-lock.json` for high and critical
+advisories without installing dependencies. It includes development tools because they
+execute during development and deployment. Run `npm run check:audit` to reproduce an
+audit failure even when all tests pass.
 Update the affected dependency; do not bypass the audit or use `npm audit fix --force` to make CI pass.
 For a direct dependency, commit both `package.json` and `package-lock.json`.
 For a compatible transitive fix, use `npm update <package> --package-lock-only` and commit
@@ -82,6 +84,8 @@ use a version-scoped override for a patched compatible major (for example,
 `"undici@^7.0.0": "^7.30.1"`). Do not force other major versions onto that version.
 Regenerate `package-lock.json` with `npm install --package-lock-only`, and remove the override
 once the upstream dependency resolves to a patched version without it.
+The `miniflare` override currently requires `ws` 8.23.0 or later within v8 for
+[GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
 Then run `npm ci` and `npm run check:ci` to verify the locked dependency tree.
 Dependabot checks npm releases every day at 04:17 UTC, including weekends, so upstream fixes
 are proposed sooner. GitHub Actions dependencies are checked weekly, including pinned commit SHAs.
@@ -90,7 +94,8 @@ CI also runs daily at 06:17 UTC on `main` to detect new advisories without waiti
 and can be started manually from GitHub Actions. A newly disclosed vulnerability can still
 fail CI until its fix is merged; the audit must remain enabled.
 Push checks run only on `main`; pull requests are always checked, and superseded PR runs are cancelled.
-The stable `check` status requires both Node.js versions, browser tests, and PR dependency review.
+The stable `check` status requires tests on every configured Node.js version, browser tests,
+the dependency audit, and PR dependency review.
 The `main` ruleset requires that status and CodeQL results without high or critical security findings.
 
 ### Updating vendored Chart.js

@@ -17,11 +17,12 @@
     "test": "vitest run",
     "test:browser": "playwright test",
     "deploy:dry-run": "wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "check:audit": "npm audit --package-lock-only --include=dev --audit-level=high",
     "check": "npm run typecheck && npm run check:frontend && npm run check:vendor && npm test",
-    "check:ci": "npm run check && npm run test:browser && npm run deploy:dry-run && npm audit --audit-level=high"
+    "check:ci": "npm run check && npm run test:browser && npm run deploy:dry-run && npm run check:audit"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261128.1",
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@playwright/test": "^1.65.1",
     "@types/node": "^26.6.11",
     "chart.js": "^4.6.2",
@@ -32,6 +33,9 @@
   },
   "overrides": {
     "esbuild": "^0.28.1",
+    "miniflare": {
+      "ws@^8.0.0": "^8.23.0"
+    },
     "sharp": "^0.35.4",
     "undici@^7.0.0": "^7.30.1"
   }
