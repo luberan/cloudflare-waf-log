@@ -22,7 +22,7 @@
     "check:ci": "npm run check && npm run test:browser && npm run deploy:dry-run && npm run check:audit"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261202.1",
+    "@cloudflare/workers-types": "^5.20261203.1",
     "@playwright/test": "^1.65.2",
     "@types/node": "^26.6.11",
     "chart.js": "^4.6.2",
