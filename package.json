@@ -29,7 +29,7 @@
     "jsdom": "^31.3.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
-    "wrangler": "^4.173.1"
+    "wrangler": "^4.175.0"
   },
   "overrides": {
     "esbuild": "^0.28.1",
