@@ -669,13 +669,15 @@ const UNKNOWN_KEY = "(unknown)";
 type Counts = Map<string, number>;
 type Facet = { selected: Set<string> | null; valueOf: (e: WafEvent) => string; counts: Counts };
 
+/** Counts by the reported key, so that a missing value and a literal "(unknown)" share one row. */
 function increment(counts: Counts, value: string): void {
-  counts.set(value, (counts.get(value) ?? 0) + 1);
+  const key = value || UNKNOWN_KEY;
+  counts.set(key, (counts.get(key) ?? 0) + 1);
 }
 
 function topCounts(counts: Counts, limit = Infinity): { key: string; count: number }[] {
   return [...counts]
-    .map(([value, count]) => ({ key: value || UNKNOWN_KEY, count }))
+    .map(([key, count]) => ({ key, count }))
     .sort((a, b) => b.count - a.count)
     .slice(0, limit);
 }
@@ -752,7 +754,7 @@ async function getSummary(acc: Account, f: Filters): Promise<Response> {
   const series = [...hourly]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([hour, counts]) =>
-      [...counts].map(([action, count]) => ({ hour, action: action || UNKNOWN_KEY, count })));
+      [...counts].map(([action, count]) => ({ hour, action, count })));
 
   const rowLimitReached = events.length >= MAX_WAF_ROWS;
   return json(
@@ -1152,6 +1154,11 @@ export function alignDailyRange(r: HttpRange, effectiveSeconds: number): { range
   };
 }
 
+/** Start of the last hour that begins before `untilMs`. */
+function lastHourStartMs(untilMs: number): number {
+  return (Math.ceil(untilMs / HOUR_MS) - 1) * HOUR_MS;
+}
+
 /**
  * Hourly roll-up rows are keyed by the start of their hour, so a query returns only the hours that
  * START inside the range. Moving the start to the first such hour keeps the reported range and chart
@@ -1160,8 +1167,7 @@ export function alignDailyRange(r: HttpRange, effectiveSeconds: number): { range
  */
 export function alignHourlyRange(r: HttpRange): HttpRange {
   const firstHourMs = Math.ceil(Date.parse(r.sinceIso) / HOUR_MS) * HOUR_MS;
-  const lastHourMs = (Math.ceil(Date.parse(r.untilIso) / HOUR_MS) - 1) * HOUR_MS;
-  return { ...r, sinceIso: new Date(Math.min(firstHourMs, lastHourMs)).toISOString() };
+  return { ...r, sinceIso: new Date(Math.min(firstHourMs, lastHourStartMs(Date.parse(r.untilIso)))).toISOString() };
 }
 
 // Dispatcher: pick the dataset by how wide the requested window is, mirroring how Cloudflare's own
@@ -1195,8 +1201,10 @@ async function buildHttpStats(acc: Account, r: HttpRange) {
     { tier: "hourly", window: hourly },
     { tier: "daily", window: daily },
   ];
-  // Datasets that still retain at least the end of the range.
-  const eligible = candidates.filter(({ window }) => untilMs > nowMs - window.notOlderThanSeconds * 1000);
+  // Datasets that still retain at least the end of the range. For the hourly roll-up that is the start
+  // of its last hour, because an hour is either returned as a whole or not at all.
+  const eligible = candidates.filter(({ tier, window }) =>
+    (tier === "hourly" ? lastHourStartMs(untilMs) : untilMs) > nowMs - window.notOlderThanSeconds * 1000);
   const selected =
     eligible.find(({ window }) =>
       requestedSeconds <= window.maxDurationSeconds &&

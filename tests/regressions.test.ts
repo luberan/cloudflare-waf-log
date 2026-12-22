@@ -157,17 +157,31 @@ describe("WAF snapshot", () => {
     stubCloudflare({ Events: { firewallEventsAdaptive: [
       { datetime: "2026-09-10T11:30:00Z", userAgent: "", ruleId: "" },
       { datetime: "2026-09-10T11:31:00Z", userAgent: null },
+      // A client can send the placeholder itself; it must not produce a second row with the same key.
+      { datetime: "2026-09-10T11:32:00Z", userAgent: "(unknown)" },
     ] } });
 
     const { body } = await get(apiUrl("stats", range(1)));
 
-    expect(body.byUserAgent).toEqual([{ key: "(unknown)", count: 2 }]);
-    expect(body.byRule).toEqual([{ key: "(unknown)", count: 2 }]);
-    expect(body.series).toEqual([{ hour: "2026-09-10T11:00:00Z", action: "(unknown)", count: 2 }]);
+    expect(body.byUserAgent).toEqual([{ key: "(unknown)", count: 3 }]);
+    expect(body.byRule).toEqual([{ key: "(unknown)", count: 3 }]);
+    expect(body.series).toEqual([{ hour: "2026-09-10T11:00:00Z", action: "(unknown)", count: 3 }]);
   });
 });
 
 describe("HTTP roll-up buckets", () => {
+  it("uses the daily roll-up when the hour containing the range is no longer retained", async () => {
+    // 72 h of hourly retention ends at 12:37, so the 12:00 bucket that holds this window is gone.
+    nowSpy.mockReturnValue(Date.parse("2026-09-10T12:37:00Z"));
+    const queries = stubCloudflare();
+
+    const { status, body } = await get(apiUrl("http-stats", { since: "2026-09-07T12:40:00Z", until: "2026-09-07T12:50:00Z" }));
+
+    expect(status).toBe(200);
+    expect(body.dataset).toBe("daily");
+    expect(queries.some(query => query.text.includes("httpRequests1hGroups(") )).toBe(false);
+  });
+
   it("starts an hourly roll-up at the first bucket Cloudflare can return", async () => {
     const until = NOW + 37 * 60_000;
     nowSpy.mockReturnValue(until);
