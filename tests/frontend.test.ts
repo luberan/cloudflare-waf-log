@@ -404,3 +404,151 @@ describe("dashboard API error handling", () => {
     expect(document.querySelector("#error")?.textContent).toBe("Cloudflare GraphQL error: quota exceeded");
   });
 });
+
+describe("dashboard controls and notices", () => {
+  type Routes = Record<string, ApiHandler>;
+
+  function openDashboard(routes: Routes = {}) {
+    const handlers: Routes = {
+      "/api/accounts": () => ({ accounts: [{ id: "a", label: "A" }] }),
+      "/api/zones": () => ({ zones: [{ id: "zone-a", name: "a.test", plan: "Free" }] }),
+      "/api/waf-settings": () => ({ maxRangeSeconds: 86400, source: "cloudflare" }),
+      "/api/stats": () => emptyWafSummary,
+      "/api/http-stats": () => emptyHttpSummary,
+      ...routes,
+    };
+    return createDashboard((url) => {
+      const handler = handlers[url.pathname];
+      if (!handler) throw new Error(`Unexpected request: ${url}`);
+      return handler(url);
+    });
+  }
+
+  type Dashboard = ReturnType<typeof createDashboard>;
+  const button = ({ document }: Dashboard, id: string) => document.querySelector(`#${id}`) as HTMLButtonElement;
+  const text = ({ document }: Dashboard, selector: string) => document.querySelector(selector)?.textContent ?? "";
+  const statsRequests = ({ requests }: Dashboard) => requests.filter(url => url.pathname === "/api/stats");
+
+  it("keeps rows and chart values without a real value out of the interactive filters", async () => {
+    const dashboard = openDashboard({ "/api/stats": () => ({
+      ...emptyWafSummary,
+      byAction: [{ key: "block", count: 3 }],
+      byCountry: [{ key: "(unknown)", count: 2 }, { key: "US", count: 1 }],
+      byUserAgent: [{ key: "(unknown)", count: 2 }, { key: "curl/8", count: 1 }],
+    }) });
+    await waitUntil(() => text(dashboard, "#kpiTotal") === "3");
+
+    const [unknown, curl] = dashboard.document.querySelectorAll<HTMLElement>("#tblUa tbody tr");
+    expect(unknown.textContent).toContain("(unknown)");
+    expect(unknown.getAttribute("role")).toBeNull();
+    expect(unknown.hasAttribute("tabindex")).toBe(false);
+    expect(curl.getAttribute("role")).toBe("button");
+    expect([...dashboard.document.querySelectorAll("#chartCountryControls button")].map(element => element.textContent))
+      .toEqual(["US (1)"]);
+  });
+
+  it.each(["#chartCountryControls button", "#tblRules tbody tr"])("keeps keyboard focus on %s after toggling it", async (selector) => {
+    const dashboard = openDashboard({ "/api/stats": () => ({
+      ...emptyWafSummary,
+      byCountry: [{ key: "US", count: 2 }, { key: "CZ", count: 1 }],
+      byRule: [{ key: "rule-1", count: 2 }, { key: "rule-2", count: 1 }],
+    }) });
+    const second = () => dashboard.document.querySelectorAll<HTMLElement>(selector)[1];
+    await waitUntil(() => Boolean(second()));
+    const before = second();
+    before.focus();
+    before.click();
+    await waitUntil(() => second()?.getAttribute("aria-pressed") === "true");
+
+    expect(second()).not.toBe(before);
+    expect(dashboard.document.activeElement).toBe(second());
+  });
+
+  it("says how many matching events the table leaves out", async () => {
+    const dashboard = openDashboard({ "/api/stats": () => ({
+      ...emptyWafSummary, byAction: [{ key: "block", count: 1234 }], events: [{ action: "block" }, { action: "block" }],
+    }) });
+    await waitUntil(() => text(dashboard, "#kpiTotal") === "1,234");
+
+    expect(text(dashboard, "#eventsCount")).toBe("(latest 2 of 1,234)");
+  });
+
+  it("keeps the tabs working and the reason visible when no account can be loaded", async () => {
+    const dashboard = openDashboard({ "/api/accounts": () => ({ accounts: [], incomplete: ["ACME"] }) });
+    await waitUntil(() => Boolean(text(dashboard, "#error")));
+    expect(text(dashboard, "#error")).toContain("ACME");
+
+    button(dashboard, "tab-http").click();
+
+    expect(dashboard.document.querySelector("#view-http")?.hasAttribute("hidden")).toBe(false);
+    expect(text(dashboard, "#error")).toContain("ACME");
+    expect((dashboard.document.querySelector("#error") as HTMLElement).style.display).toBe("block");
+    expect(button(dashboard, "refresh").disabled).toBe(true);
+  });
+
+  it("names incomplete accounts next to the loaded data", async () => {
+    const dashboard = openDashboard({
+      "/api/accounts": () => ({ accounts: [{ id: "a", label: "A" }], incomplete: ["ACME"] }),
+    });
+    await waitUntil(() => text(dashboard, "#kpiTotal") === "0");
+
+    expect(text(dashboard, "#warn")).toContain("secret is missing: ACME.");
+  });
+
+  it("reflects edited filters in the badge even when the load fails", async () => {
+    let fail = false;
+    const dashboard = openDashboard({ "/api/stats": () => {
+      if (fail) throw new Error("invalid 'asn' filter value");
+      return emptyWafSummary;
+    } });
+    await waitUntil(() => text(dashboard, "#kpiTotal") === "0");
+    fail = true;
+    (dashboard.document.querySelector("#asnFilter") as HTMLInputElement).value = "nonsense";
+    button(dashboard, "refresh").click();
+    await waitUntil(() => text(dashboard, "#error") !== "");
+
+    expect(text(dashboard, "#filtersActiveCount")).toBe("1");
+    expect((dashboard.document.querySelector("#filtersActiveCount") as HTMLElement).style.display).toBe("inline-block");
+  });
+
+  it("allows one export at a time and reports a truncated file once", async () => {
+    const exports: ReturnType<typeof deferred<void>>[] = [];
+    const dashboard = openDashboard();
+    await waitUntil(() => !button(dashboard, "exportCsv").disabled);
+    const { window } = dashboard;
+    Object.assign(window.URL, { createObjectURL: () => "blob:test", revokeObjectURL: () => {} });
+    vi.spyOn(window.HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const originalFetch = window.fetch as unknown as (input: string) => Promise<unknown>;
+    Object.assign(window, { fetch: async (input: string) => {
+      if (!input.startsWith("/api/export.csv")) return originalFetch(input);
+      const pending = deferred<void>();
+      exports.push(pending);
+      await pending.promise;
+      const headers: Record<string, string> = { "x-truncated": "1", "x-event-count": "10000" };
+      return { ...response(""), headers: { get: (name: string) => headers[name] ?? null } };
+    } });
+
+    button(dashboard, "exportCsv").click();
+    expect(button(dashboard, "exportCsv").disabled).toBe(true);
+    // A load that finishes meanwhile must not re-enable the button.
+    button(dashboard, "refresh").click();
+    await waitUntil(() => !button(dashboard, "refresh").disabled);
+    expect(button(dashboard, "exportCsv").disabled).toBe(true);
+    exports[0].resolve();
+    await waitUntil(() => !button(dashboard, "exportCsv").disabled);
+    button(dashboard, "exportCsv").click();
+    await waitUntil(() => exports.length === 2);
+    exports[1].resolve();
+    await waitUntil(() => !button(dashboard, "exportCsv").disabled);
+
+    expect(text(dashboard, "#warn").match(/reached its 10,000-row limit/g)).toHaveLength(1);
+    expect(statsRequests(dashboard)).toHaveLength(2);
+  });
+
+  it("aligns numeric column headers with their values", () => {
+    const dashboard = openDashboard();
+
+    const header = dashboard.document.querySelector("#tblRules th.num")!;
+    expect(dashboard.window.getComputedStyle(header).textAlign).toBe("right");
+  });
+});

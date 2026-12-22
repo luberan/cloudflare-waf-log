@@ -9,7 +9,7 @@
 <style>
   :root {
     --bg: #0f1115; --panel: #171a21; --border: #262b36; --fg: #e6e8ee; --muted: #8a93a6;
-    --accent: #f6821f; --ok: #2ecc71; --warn: #f1c40f; --bad: #e74c3c; --info: #3498db;
+    --accent: #f6821f;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -22,17 +22,16 @@
   header label { color: var(--muted); display: inline-flex; align-items: center; gap: .45rem; font-size: 14px; }
   header label input, header label select, header label textarea { color: var(--fg); min-width: 0; max-width: 100%; }
   header select, header input, header textarea, header button { padding: .5rem .7rem; font-size: 14px; }
-  header button { font-size: 14px; }
   details.filters-bar { background: #0c0e13; border: 1px solid var(--border); border-radius: 8px; padding: 0; }
   details.filters-bar > summary { list-style: none; cursor: pointer; padding: .6rem .9rem; color: var(--muted); font-size: 14px; display: flex; align-items: center; gap: .6rem; user-select: none; }
   details.filters-bar > summary::-webkit-details-marker { display: none; }
   details.filters-bar > summary::before { content: "▸"; transition: transform .15s; display: inline-block; }
   details.filters-bar[open] > summary::before { transform: rotate(90deg); }
+  details.filters-bar[open] > summary .hint { display: none; }
   details.filters-bar > summary .badge-count { background: var(--accent); color: #000; font-weight: 600; padding: 2px 10px; border-radius: 999px; font-size: 12.5px; }
   details.filters-bar .filters-grid { padding: .25rem .9rem .85rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: .65rem .9rem; }
-  details.filters-bar .filters-grid label { display: flex; flex-direction: column; gap: .3rem; font-size: 13px; color: var(--muted); }
+  details.filters-bar .filters-grid label { display: flex; flex-direction: column; align-items: stretch; gap: .3rem; font-size: 13px; color: var(--muted); }
   details.filters-bar .filters-grid input, details.filters-bar .filters-grid textarea { width: 100%; padding: .5rem .65rem; font-size: 14px; }
-  .chip { font-size: 13px !important; padding: 4px 12px !important; }
   select, input, textarea, button { background: #0c0e13; color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: .4rem .55rem; font: inherit; }
   textarea { resize: vertical; min-height: 2.5rem; }
   button { cursor: pointer; }
@@ -43,15 +42,13 @@
   .panel h2 { margin: 0 0 .75rem; font-size: .85rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 600; }
   .col-12 { grid-column: span 12; } .col-8 { grid-column: span 8; } .col-6 { grid-column: span 6; } .col-4 { grid-column: span 4; } .col-3 { grid-column: span 3; }
   @media (max-width: 1100px) { .col-8, .col-6, .col-4, .col-3 { grid-column: span 12; } }
-  .filters { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
-  .filters label { color: var(--muted); display: inline-flex; align-items: center; gap: .35rem; }
   .stat { display: flex; flex-direction: column; gap: .25rem; }
   .stat .v { font-size: 1.6rem; font-weight: 700; }
   .stat .l { color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th, td { padding: .35rem .5rem; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
-  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
   .scroll { max-height: 420px; overflow: auto; }
   .badge { padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; }
   .b-block { background: rgba(231,76,60,.15); color: #ff7a6b; }
@@ -64,8 +61,8 @@
   .chart-wrap { position: relative; height: 260px; }
   .chart-wrap.tall { height: 320px; }
   .row-actions { display: flex; gap: .35rem; flex-wrap: wrap; }
-  .chip { background: #0c0e13; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 11.5px; cursor: pointer; user-select: none; }
-  .chip.active { background: var(--accent); color: #000; border-color: var(--accent); }
+  button.chip { background: #0c0e13; border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer; user-select: none; }
+  button.chip.active { background: var(--accent); color: #000; border-color: var(--accent); }
   tr.row-toggle { cursor: pointer; transition: opacity .12s ease; }
   tr.row-toggle:hover td { background: rgba(246,130,31,.08); }
   tr.row-toggle.active td { color: var(--accent); font-weight: 600; background: rgba(246,130,31,.06); }
@@ -79,7 +76,6 @@
   .b-status-4xx { background: rgba(241,196,15,.15); color: #ffd84d; }
   .b-status-5xx { background: rgba(231,76,60,.15); color: #ff7a6b; }
   .b-status-other { background: rgba(155,89,182,.15); color: #c39bd3; }
-  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
   .chart-a11y-controls { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }
   .chart-a11y-controls:focus-within { position: static; width: auto; height: auto; margin: .5rem 0 0; overflow: visible; clip: auto; white-space: normal; display: flex; flex-wrap: wrap; gap: .35rem; }
 </style>
@@ -93,9 +89,9 @@
       <button id="tab-http" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-http" tabindex="-1" data-tab="http">📊 HTTP Traffic</button>
     </div>
     <label>Account: <select id="account"></select></label>
-    <label>Zone: <select id="zone"></select></label>
+    <label>Zone: <select id="zone" disabled></select></label>
     <label>Range:
-      <select id="range">
+      <select id="range" disabled>
         <option value="1">1 h</option>
         <option value="6">6 h</option>
         <option value="24" selected>24 h</option>
@@ -104,9 +100,9 @@
     <span class="grow"></span>
     <span id="wafControls">
       <button id="clearFilters" title="Clears all filters (action, host, path, rule, country, ASN, UA)">Clear</button>
-      <button id="exportCsv" title="Export raw events with current filters (up to 10 000 rows)">Export CSV</button>
+      <button id="exportCsv" disabled title="Export raw events with current filters (up to 10 000 rows)">Export CSV</button>
     </span>
-    <button id="refresh" class="primary">Load</button>
+    <button id="refresh" class="primary" disabled>Load</button>
   </div>
   <div class="row" id="wafActions" style="gap:.5rem">
     <span class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:.04em">Action:</span>
@@ -121,7 +117,7 @@
     </div>
   </div>
   <details class="filters-bar" id="filtersDetails">
-    <summary>Filters <span id="filtersActiveCount" class="badge-count" style="display:none">0</span><span class="muted" style="margin-left:auto;font-size:11px">click to expand</span></summary>
+    <summary>Filters <span id="filtersActiveCount" class="badge-count" style="display:none">0</span><span class="hint muted" style="margin-left:auto;font-size:11px">click to expand</span></summary>
     <div class="filters-grid">
       <label>Host <input id="hostFilter" type="text" placeholder="www.example.com" /></label>
       <label>Path <textarea id="pathFilter" rows="2" placeholder="One exact path per line"></textarea></label>

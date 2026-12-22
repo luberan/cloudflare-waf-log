@@ -656,9 +656,13 @@ describe("HTTP aggregation", () => {
 
     expect(response.status).toBe(200);
     expect(body.dataset).toBe(dataset);
-    expect(body.range.clamped).toBe(delayMs > 0);
-    expect(body.range.effectiveSeconds).toBe(hours * 3600 - delayMs / 1000);
-    expect(actualSince).toBe(new Date(Date.parse(since) + delayMs).toISOString());
+    // Drift is cut from the query but not reported as a shortened range.
+    expect(body.range.clamped).toBe(false);
+    // Hourly roll-up rows are keyed by the start of the hour, so the query starts at the next one.
+    const cutoff = Date.parse(since) + delayMs;
+    const effectiveSince = dataset === "hourly" ? Math.ceil(cutoff / hour) * hour : cutoff;
+    expect(body.range.effectiveSeconds).toBe((clientNow - effectiveSince) / 1000);
+    expect(actualSince).toBe(new Date(effectiveSince).toISOString());
   });
 
   it("uses the no-dimension performance aggregate and seven upstream calls on an adaptive cold load", async () => {
