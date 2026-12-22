@@ -2,7 +2,7 @@
  * Cloudflare Worker — WAF events dashboard (multi-account)
  *
  * Endpoints:
- *   GET /api/accounts                              → list of configured accounts (id + label)
+ *   GET /api/accounts                              → list of configured accounts (id + label) + ids of incomplete ones
  *   GET /api/zones?account=<id>                    → list of zones for the given account
  *   GET /api/log?account=<id>&zone=<id>&...        → individual events (firewallEventsAdaptive)
  *   GET /api/stats?account=<id>&zone=<id>&...      → WAF aggregations (firewallEventsAdaptive, client-side grouped)
@@ -16,7 +16,7 @@
  *     CFACC_<ID>_LABEL     – what appears in the UI dropdown (e.g. "ACME Inc.")
  *     CFACC_<ID>_ACCOUNT   – Cloudflare Account ID (32 hex chars)
  *     CFACC_<ID>_TOKEN     – Cloudflare API token (read-only)
- *   <ID> is any short identifier [A-Z0-9_], it appears in the URL as ?account=<id>.
+ *   <ID> is any short identifier [A-Z0-9_], it appears in the URL as ?account=<id> (case-insensitive).
  *
  *   Example — two accounts:
  *     CFACC_PERSONAL_LABEL   = "My account"
@@ -63,12 +63,18 @@ async function timedFetch<T>(
   consume: (response: Response) => Promise<T>,
 ): Promise<T> {
   const signal = AbortSignal.timeout(CF_FETCH_TIMEOUT_MS);
+  let response: Response | undefined;
   try {
-    const response = await fetch(input, { ...init, signal });
+    response = await fetch(input, { ...init, signal });
     return await consume(response);
   } catch (e) {
     if (signal.aborted || (e instanceof DOMException && e.name === "TimeoutError")) {
       throw new HttpError(504, "upstream request to Cloudflare timed out");
+    }
+    if (!response) {
+      // No response at all: a connection failure, not a bug in this Worker.
+      console.error("Upstream connection error:", e);
+      throw new HttpError(502, "upstream request to Cloudflare failed");
     }
     throw e;
   }
@@ -86,7 +92,7 @@ export type Filters = {
   source?: string[];
   clientAsn?: number[];
   userAgent?: string[];
-  limit?: number;
+  limit: number;
 };
 
 /** One raw row of `firewallEventsAdaptive`, as selected by the Events query. */
@@ -107,10 +113,16 @@ type WafEvent = {
   rayName?: string;
 };
 
+// Hard row limit of one firewallEventsAdaptive query.
+const MAX_WAF_ROWS = 10000;
+const MAX_LOG_ROWS = 1000;
 const MAX_FILTER_VALUES = 100;
 const MAX_FILTER_VALUE_LENGTH = 4096;
 const MAX_ANALYTICS_RANGE_SECONDS = 31 * 24 * 60 * 60;
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_SECONDS = 24 * 60 * 60;
+const DEFAULT_RANGE_MS = DAY_SECONDS * 1000;
 
 function isoQueryValue(url: URL, name: string, fallbackMs: number): { iso: string; ms: number } {
   const raw = url.searchParams.get(name);
@@ -127,6 +139,14 @@ function validateTimeRange(sinceMs: number, untilMs: number): void {
   if ((untilMs - sinceMs) / 1000 > MAX_ANALYTICS_RANGE_SECONDS) {
     throw new HttpError(400, "requested range exceeds 31 days");
   }
+}
+
+/** The validated `since`/`until` parameters; the default is the 24 hours before `until` (or now). */
+function parseTimeRange(url: URL): { sinceIso: string; untilIso: string } {
+  const until = isoQueryValue(url, "until", Date.now());
+  const since = isoQueryValue(url, "since", until.ms - DEFAULT_RANGE_MS);
+  validateTimeRange(since.ms, until.ms);
+  return { sinceIso: since.iso, untilIso: until.iso };
 }
 
 function json(data: unknown, init: ResponseInit = {}): Response {
@@ -192,9 +212,10 @@ async function readUpstreamJson<T>(res: Response, api: string): Promise<T> {
 
 // Accounts are derived from Worker secrets which cannot change without a redeploy (and a redeploy
 // spins up a fresh isolate), so the parsed list is memoized per Env for the isolate's lifetime.
-const accountsCache = new WeakMap<Env, Account[]>();
+type AccountConfig = { accounts: Account[]; incomplete: string[] };
+const accountsCache = new WeakMap<Env, AccountConfig>();
 
-function loadAccounts(env: Env): Account[] {
+function loadAccounts(env: Env): AccountConfig {
   const cached = accountsCache.get(env);
   if (cached) return cached;
 
@@ -217,16 +238,26 @@ function loadAccounts(env: Env): Account[] {
     parts.set(id, entry);
   }
 
-  const out: Account[] = [];
+  const accounts: Account[] = [];
   const incomplete: string[] = [];
   for (const [id, p] of parts) {
     if (p.label !== undefined && p.accountId !== undefined && p.token !== undefined) {
-      out.push({ id: id.toLowerCase(), label: p.label, accountId: p.accountId, token: p.token });
+      accounts.push({ id: id.toLowerCase(), label: p.label, accountId: p.accountId, token: p.token });
     } else {
       incomplete.push(id);
     }
   }
-  if (out.length === 0) {
+  accounts.sort((a, b) => a.label.localeCompare(b.label));
+  const config = { accounts, incomplete: incomplete.sort() };
+  accountsCache.set(env, config);
+  return config;
+}
+
+function pickAccount(env: Env, url: URL): Account {
+  const id = url.searchParams.get("account");
+  if (!id) throw new HttpError(400, "missing 'account' query parameter");
+  const { accounts, incomplete } = loadAccounts(env);
+  if (!accounts.length) {
     throw new HttpError(
       500,
       incomplete.length
@@ -234,15 +265,7 @@ function loadAccounts(env: Env): Account[] {
         : "No accounts configured — set CFACC_<ID>_LABEL, _ACCOUNT, _TOKEN as Worker secrets",
     );
   }
-  out.sort((a, b) => a.label.localeCompare(b.label));
-  accountsCache.set(env, out);
-  return out;
-}
-
-function pickAccount(env: Env, url: URL): Account {
-  const id = url.searchParams.get("account");
-  if (!id) throw new HttpError(400, "missing 'account' query parameter");
-  const acc = loadAccounts(env).find((a) => a.id === id);
+  const acc = accounts.find((a) => a.id === id.toLowerCase());
   if (!acc) throw new HttpError(404, `unknown account '${id}'`);
   return acc;
 }
@@ -250,10 +273,7 @@ function pickAccount(env: Env, url: URL): Account {
 export function parseFilters(url: URL): Filters {
   const zone = requireZone(url);
 
-  const now = Date.now();
-  const since = isoQueryValue(url, "since", now - 24 * 60 * 60 * 1000);
-  const until = isoQueryValue(url, "until", now);
-  validateTimeRange(since.ms, until.ms);
+  const { sinceIso, untilIso } = parseTimeRange(url);
 
   const multi = (name: string, splitCommas = true) => {
     const v = url.searchParams
@@ -290,8 +310,8 @@ export function parseFilters(url: URL): Filters {
 
   return {
     zoneTag: zone,
-    datetimeGeq: since.iso,
-    datetimeLeq: until.iso,
+    datetimeGeq: sinceIso,
+    datetimeLeq: untilIso,
     action: multi("action"),
     clientCountryName: multi("country")?.map((country) => country.toUpperCase()),
     clientRequestHTTPHost: multi("host"),
@@ -300,7 +320,7 @@ export function parseFilters(url: URL): Filters {
     source: multi("source"),
     clientAsn: multiInt("asn"),
     userAgent: multi("ua", false),
-    limit: Math.min(limit, 1000),
+    limit: Math.min(limit, MAX_LOG_ROWS),
   };
 }
 
@@ -342,11 +362,33 @@ async function gql<T>(acc: Account, query: string, variables: Record<string, unk
   }, async (res) => {
     const body = await readUpstreamJson<{ data?: T; errors?: unknown[] }>(res, "GraphQL API");
     if (!res.ok || body?.errors?.length || !body?.data) {
-      const detail = upstreamMessages(body?.errors) || res.statusText;
+      const detail = upstreamMessages(body?.errors) || (res.ok ? "response without data" : res.statusText);
       throw new UpstreamError(res.status, `Cloudflare GraphQL error${detail ? `: ${detail}` : ""}`);
     }
     return body.data;
   });
+}
+
+/** Queries a single zone (as `$zoneTag`) and returns its node, or undefined when Cloudflare sends none. */
+async function gqlZone<T>(
+  acc: Account,
+  zoneTag: string,
+  query: string,
+  variables: Record<string, unknown> = {},
+): Promise<T | undefined> {
+  type Resp = { viewer?: { zones?: T[] } };
+  const data = await gql<Resp>(acc, query, { zoneTag, ...variables });
+  return data.viewer?.zones?.[0];
+}
+
+/** Runs an optional upstream lookup whose failure must not fail the request; the reason is logged. */
+async function bestEffort<T>(what: string, fallback: T, load: () => Promise<T>): Promise<T> {
+  try {
+    return await load();
+  } catch (e) {
+    console.warn(`${what} unavailable: ${e instanceof Error ? e.message : String(e)}`);
+    return fallback;
+  }
 }
 
 // Cloudflare zone tags are 32 hex characters; the looser charset still rules out path segments such
@@ -379,14 +421,13 @@ async function assertAccountZone(acc: Account, zone: string): Promise<void> {
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 function listAccounts(env: Env): Response {
-  // Never 500 here — an empty list lets the dashboard show its first-run setup hint.
-  let accounts: { id: string; label: string }[] = [];
-  try {
-    accounts = loadAccounts(env).map((a) => ({ id: a.id, label: a.label }));
-  } catch (e) {
-    if (!(e instanceof HttpError)) throw e;
-  }
-  return json({ accounts });
+  // Never an error — an empty list lets the dashboard show its first-run setup hint. Incomplete
+  // accounts are named, so that a missing or misspelled secret does not just hide the account.
+  const { accounts, incomplete } = loadAccounts(env);
+  return json({
+    accounts: accounts.map(({ id, label }) => ({ id, label })),
+    ...(incomplete.length ? { incomplete } : {}),
+  });
 }
 
 const ZONES_PER_PAGE = 50;
@@ -485,12 +526,13 @@ async function fetchEvents(acc: Account, f: Filters, limit: number): Promise<Waf
   if (f.clientRequestPath?.length) filter.clientRequestPath_in = f.clientRequestPath;
   if (f.ruleId?.length) filter.ruleId_in = f.ruleId;
   if (f.source?.length) filter.source_in = f.source;
-  if (f.clientAsn?.length) filter.clientAsn_in = f.clientAsn;
+  // Cloudflare's schema types this filter as [string!], like the clientAsn output field.
+  if (f.clientAsn?.length) filter.clientAsn_in = f.clientAsn.map(String);
   if (f.userAgent?.length) filter.userAgent_in = f.userAgent;
 
-  type Resp = { viewer: { zones: { firewallEventsAdaptive: WafEvent[] }[] } };
-  const data = await gql<Resp>(acc, query, { zoneTag: f.zoneTag, limit, filter });
-  return data.viewer.zones[0]?.firewallEventsAdaptive ?? [];
+  type Resp = { firewallEventsAdaptive?: WafEvent[] };
+  const zone = await gqlZone<Resp>(acc, f.zoneTag, query, { limit, filter });
+  return zone?.firewallEventsAdaptive ?? [];
 }
 
 // Cache TTL for fetched events in the Worker Cache API. Short TTL keeps the data
@@ -509,7 +551,23 @@ function accountCacheScope(acc: Account): Promise<string> {
   return scope;
 }
 
-async function cachedAnalytics<T>(keyUrl: URL, load: () => Promise<T>): Promise<{ value: T; cacheState: CacheState }> {
+/**
+ * Cached per account credentials, zone and the REQUESTED time range. The range Cloudflare is really
+ * asked for may be clamped to a retention limit that moves with every second, so it has to be part of
+ * the cached value: as a key it would never match again.
+ */
+async function cachedAnalytics<T>(
+  acc: Account,
+  kind: string,
+  params: Record<string, string>,
+  load: () => Promise<T>,
+): Promise<{ value: T; cacheState: CacheState }> {
+  const keyUrl = new URL(`https://waf-cache.internal/v3/${kind}`);
+  keyUrl.search = new URLSearchParams({
+    account: acc.accountId,
+    scope: await accountCacheScope(acc),
+    ...params,
+  }).toString();
   const cacheKey = new Request(keyUrl.toString(), { method: "GET" });
   let cache: Cache | undefined;
   try {
@@ -532,61 +590,59 @@ async function cachedAnalytics<T>(keyUrl: URL, load: () => Promise<T>): Promise<
   }
 }
 
-async function cachedFetchEvents(
-  acc: Account,
-  f: Filters,
-  limit: number,
-): Promise<{ events: WafEvent[]; cacheState: CacheState }> {
-  const keyUrl = new URL("https://waf-cache.internal/v2/events");
-  keyUrl.searchParams.set("account", acc.accountId);
-  keyUrl.searchParams.set("scope", await accountCacheScope(acc));
-  keyUrl.searchParams.set("zone", f.zoneTag);
-  keyUrl.searchParams.set("from", f.datetimeGeq);
-  keyUrl.searchParams.set("to", f.datetimeLeq);
-  keyUrl.searchParams.set("action", (f.action ?? []).slice().sort().join(","));
-  keyUrl.searchParams.set("source", (f.source ?? []).slice().sort().join(","));
-  keyUrl.searchParams.set("limit", String(limit));
-  const { value: events, cacheState } = await cachedAnalytics(keyUrl, () => fetchEvents(acc, f, limit));
-  return { events, cacheState };
+type WafSample = { events: WafEvent[]; range: WafRangeInfo };
+
+// Raw rows for the outer WAF query (zone + time + action + source).
+function cachedWafSample(acc: Account, f: Filters): Promise<{ value: WafSample; cacheState: CacheState }> {
+  const params = {
+    zone: f.zoneTag,
+    from: f.datetimeGeq,
+    to: f.datetimeLeq,
+    action: (f.action ?? []).slice().sort().join(","),
+    source: (f.source ?? []).slice().sort().join(","),
+    limit: String(MAX_WAF_ROWS),
+  };
+  return cachedAnalytics(acc, "waf-sample", params, async () => {
+    const { filters, range } = await clampWafFilters(acc, f);
+    return { events: await fetchEvents(acc, filters, MAX_WAF_ROWS), range };
+  });
 }
 
 async function getEvents(acc: Account, f: Filters): Promise<Response> {
-  const prepared = await clampWafFilters(acc, f);
-  const events = await fetchEvents(acc, prepared.filters, prepared.filters.limit ?? 200);
-  return json({ events, range: prepared.range });
+  const { filters, range } = await clampWafFilters(acc, f);
+  return json({ events: await fetchEvents(acc, filters, f.limit), range });
 }
 
-const CSV_COLUMNS: { header: string; key: keyof WafEvent }[] = [
-  { header: "datetime", key: "datetime" },
-  { header: "action", key: "action" },
-  { header: "source", key: "source" },
-  { header: "clientIP", key: "clientIP" },
-  { header: "clientAsn", key: "clientAsn" },
-  { header: "clientCountryName", key: "clientCountryName" },
-  { header: "clientASNDescription", key: "clientASNDescription" },
-  { header: "clientRequestHTTPHost", key: "clientRequestHTTPHost" },
-  { header: "clientRequestPath", key: "clientRequestPath" },
-  { header: "clientRequestHTTPMethodName", key: "clientRequestHTTPMethodName" },
-  { header: "userAgent", key: "userAgent" },
-  { header: "ruleId", key: "ruleId" },
-  { header: "rayName", key: "rayName" },
+const CSV_COLUMNS: (keyof WafEvent)[] = [
+  "datetime",
+  "action",
+  "source",
+  "clientIP",
+  "clientAsn",
+  "clientCountryName",
+  "clientASNDescription",
+  "clientRequestHTTPHost",
+  "clientRequestPath",
+  "clientRequestHTTPMethodName",
+  "userAgent",
+  "ruleId",
+  "rayName",
 ];
 
 function csvEscape(v: unknown): string {
   if (v === null || v === undefined) return "";
   const s = String(v);
   // Prefix formula-trigger chars to prevent CSV injection in Excel/Sheets.
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  const safe = /^[=+\-@\t\r\n]/.test(s) ? `'${s}` : s;
   return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
 async function exportCsv(acc: Account, f: Filters): Promise<Response> {
-  const prepared = await clampWafFilters(acc, f);
-  f = prepared.filters;
-  const events = await fetchEvents(acc, f, 10000);
-  const lines = [CSV_COLUMNS.map((c) => c.header).join(",")];
+  const { filters, range } = await clampWafFilters(acc, f);
+  const events = await fetchEvents(acc, filters, MAX_WAF_ROWS);
+  const lines = [CSV_COLUMNS.join(",")];
   for (const e of events) {
-    lines.push(CSV_COLUMNS.map((c) => csvEscape(e[c.key])).join(","));
+    lines.push(CSV_COLUMNS.map((column) => csvEscape(e[column])).join(","));
   }
   // UTF-8 BOM so Excel opens it with correct encoding.
   const body = "\uFEFF" + lines.join("\r\n") + "\r\n";
@@ -598,19 +654,53 @@ async function exportCsv(acc: Account, f: Filters): Promise<Response> {
       "content-type": "text/csv; charset=utf-8",
       "content-disposition": `attachment; filename="${filename}"`,
       "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
       "x-event-count": String(events.length),
-      "x-truncated": events.length >= 10000 ? "1" : "0",
-      "x-range-clamped": prepared.range.clamped ? "1" : "0",
-      "x-effective-range-seconds": String(prepared.range.effectiveSeconds),
+      "x-truncated": events.length >= MAX_WAF_ROWS ? "1" : "0",
+      "x-range-clamped": range.clamped ? "1" : "0",
+      "x-effective-range-seconds": String(range.effectiveSeconds),
     },
   });
 }
 
+// Label for rows where Cloudflare reports no value (e.g. a request without a User-Agent header).
+const UNKNOWN_KEY = "(unknown)";
+
+type Counts = Map<string, number>;
+type Facet = { selected: Set<string> | null; valueOf: (e: WafEvent) => string; counts: Counts };
+
+function increment(counts: Counts, value: string): void {
+  counts.set(value, (counts.get(value) ?? 0) + 1);
+}
+
+function topCounts(counts: Counts, limit = Infinity): { key: string; count: number }[] {
+  return [...counts]
+    .map(([value, count]) => ({ key: value || UNKNOWN_KEY, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, limit);
+}
+
+function createFacet(selected: (string | number)[] | undefined, valueOf: Facet["valueOf"]): Facet {
+  return { selected: selected?.length ? new Set(selected.map(String)) : null, valueOf, counts: new Map() };
+}
+
+/**
+ * Returns the events that pass every facet filter and counts the values of each facet in one pass.
+ * A facet ignores its own filter so that its other options stay visible: an event rejected by exactly
+ * one facet therefore still counts there, and only there.
+ */
+function applyFacets(events: WafEvent[], facets: Facet[]): WafEvent[] {
+  return events.filter((e) => {
+    const rejecting = facets.filter((facet) => facet.selected && !facet.selected.has(facet.valueOf(e)));
+    if (rejecting.length === 0) for (const facet of facets) increment(facet.counts, facet.valueOf(e));
+    else if (rejecting.length === 1) increment(rejecting[0].counts, rejecting[0].valueOf(e));
+    return rejecting.length === 0;
+  });
+}
+
 async function getSummary(acc: Account, f: Filters): Promise<Response> {
-  const prepared = await clampWafFilters(acc, f);
-  f = prepared.filters;
   // Note: on the Free tier `firewallEventsAdaptiveGroups` is NOT available (requires Pro+).
-  // So we fetch raw events (limit 10000 = hard limit) and aggregate them here in the Worker.
+  // So we fetch raw events (up to the hard row limit) and aggregate them here in the Worker.
   //
   // Drill-down facets (country, host, path, rule, asn, ua) are applied in JS, so that each
   // facet table can show all options even when one of them is an active filter
@@ -622,97 +712,60 @@ async function getSummary(acc: Account, f: Filters): Promise<Response> {
   // A facet toggle = identical outer fetch → cache HIT → the CF GraphQL roundtrip
   // (typically 500–2000 ms) is skipped.
   const outerFilters: Filters = {
-    ...f,
-    clientCountryName: undefined,
-    clientRequestHTTPHost: undefined,
-    clientRequestPath: undefined,
-    ruleId: undefined,
-    clientAsn: undefined,
-    userAgent: undefined,
+    zoneTag: f.zoneTag,
+    datetimeGeq: f.datetimeGeq,
+    datetimeLeq: f.datetimeLeq,
+    action: f.action,
+    source: f.source,
+    limit: f.limit,
   };
-  const { events, cacheState } = await cachedFetchEvents(acc, outerFilters, 10000);
+  const { value: { events, range }, cacheState } = await cachedWafSample(acc, outerFilters);
 
-  type Facet = "country" | "host" | "path" | "rule" | "asn" | "ua";
-  // Precompute filter values as Sets once (instead of Array.includes per event × per facet).
-  const fCountry = f.clientCountryName?.length ? new Set(f.clientCountryName) : null;
-  const fHost = f.clientRequestHTTPHost?.length ? new Set(f.clientRequestHTTPHost) : null;
-  const fPath = f.clientRequestPath?.length ? new Set(f.clientRequestPath) : null;
-  const fRule = f.ruleId?.length ? new Set(f.ruleId) : null;
-  // Cloudflare serializes clientAsn as a string in raw event rows, while the filter input is UInt32.
-  const fAsn = f.clientAsn?.length ? new Set(f.clientAsn.map(String)) : null;
-  const fUa = f.userAgent?.length ? new Set(f.userAgent) : null;
-  const matches = (e: WafEvent, exclude?: Facet): boolean => {
-    if (exclude !== "country" && fCountry && !fCountry.has(e.clientCountryName ?? "")) return false;
-    if (exclude !== "host" && fHost && !fHost.has(e.clientRequestHTTPHost ?? "")) return false;
-    if (exclude !== "path" && fPath && !fPath.has(e.clientRequestPath ?? "")) return false;
-    if (exclude !== "rule" && fRule && !fRule.has(e.ruleId ?? "")) return false;
-    if (exclude !== "asn" && fAsn && !fAsn.has(String(e.clientAsn ?? 0))) return false;
-    if (exclude !== "ua" && fUa && !fUa.has(e.userAgent ?? "")) return false;
-    return true;
+  const facets = {
+    country: createFacet(f.clientCountryName, (e) => e.clientCountryName ?? ""),
+    host: createFacet(f.clientRequestHTTPHost, (e) => e.clientRequestHTTPHost ?? ""),
+    path: createFacet(f.clientRequestPath, (e) => e.clientRequestPath ?? ""),
+    rule: createFacet(f.ruleId, (e) => e.ruleId ?? ""),
+    asn: createFacet(f.clientAsn, (e) => String(e.clientAsn || 0)),
+    ua: createFacet(f.userAgent, (e) => e.userAgent ?? ""),
   };
+  const filtered = applyFacets(events, Object.values(facets));
 
-  const filtered = events.filter((e) => matches(e));
-
-  const counter = (src: WafEvent[], key: (e: WafEvent) => string | null | undefined) => {
-    const m = new Map<string, number>();
-    for (const e of src) {
-      const k = key(e) ?? "(unknown)";
-      m.set(k, (m.get(k) ?? 0) + 1);
-    }
-    return [...m.entries()]
-      .map(([key, count]) => ({ key, count }))
-      .sort((a, b) => b.count - a.count);
-  };
-
-  const facetSrc = (exclude: Facet) => events.filter((e) => matches(e, exclude));
-
-  const byAction = counter(filtered, (e) => e.action);
-  const bySource = counter(filtered, (e) => e.source);
-  const byCountry = counter(facetSrc("country"), (e) => e.clientCountryName).slice(0, 50);
-  const byHost = counter(facetSrc("host"), (e) => e.clientRequestHTTPHost).slice(0, 50);
-  const byPath = counter(facetSrc("path"), (e) => e.clientRequestPath).slice(0, 50);
-  const byRule = counter(facetSrc("rule"), (e) => e.ruleId).slice(0, 50);
-  const byUserAgent = counter(facetSrc("ua"), (e) => e.userAgent).slice(0, 50);
-
-  // ASN aggregation — group by numeric ASN, keep description as label.
-  const asnSrc = facetSrc("asn");
-  const asnMap = new Map<string, { count: number; label: string }>();
-  for (const e of asnSrc) {
-    const asn = e.clientAsn ?? 0;
-    const k = String(asn);
-    const cur = asnMap.get(k);
-    if (cur) cur.count++;
-    else asnMap.set(k, { count: 1, label: e.clientASNDescription || "(unknown)" });
+  const asnLabels = new Map<string, string>();
+  for (const e of events) {
+    const asn = facets.asn.valueOf(e);
+    if (e.clientASNDescription && !asnLabels.has(asn)) asnLabels.set(asn, e.clientASNDescription);
   }
-  const byAsn = [...asnMap.entries()]
-    .map(([asn, { count, label }]) => ({ key: asn, label, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 50);
 
-  // Hourly time series, per action — from the filtered set.
-  const seriesMap = new Map<string, number>(); // key: "hour|action"
+  const actions: Counts = new Map();
+  const sources: Counts = new Map();
+  const hourly = new Map<string, Counts>(); // hour → action → count
   for (const e of filtered) {
+    increment(actions, e.action ?? "");
+    increment(sources, e.source ?? "");
     if (typeof e.datetime !== "string") continue;
     const hour = e.datetime.slice(0, 13) + ":00:00Z";
-    const k = `${hour}|${e.action}`;
-    seriesMap.set(k, (seriesMap.get(k) ?? 0) + 1);
+    let counts = hourly.get(hour);
+    if (!counts) hourly.set(hour, (counts = new Map()));
+    increment(counts, e.action ?? "");
   }
-  const series = [...seriesMap.entries()].map(([k, count]) => {
-    const [hour, action] = k.split("|");
-    return { hour, action, count };
-  });
-  series.sort((a, b) => a.hour.localeCompare(b.hour));
+  const series = [...hourly]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([hour, counts]) =>
+      [...counts].map(([action, count]) => ({ hour, action: action || UNKNOWN_KEY, count })));
 
+  const rowLimitReached = events.length >= MAX_WAF_ROWS;
   return json(
     {
-      byAction,
-      byCountry,
-      byHost,
-      byPath,
-      bySource,
-      byRule,
-      byAsn,
-      byUserAgent,
+      byAction: topCounts(actions),
+      byCountry: topCounts(facets.country.counts, 50),
+      byHost: topCounts(facets.host.counts, 50),
+      byPath: topCounts(facets.path.counts, 50),
+      bySource: topCounts(sources),
+      byRule: topCounts(facets.rule.counts, 50),
+      byAsn: topCounts(facets.asn.counts, 50)
+        .map(({ key, count }) => ({ key, label: asnLabels.get(key) ?? UNKNOWN_KEY, count })),
+      byUserAgent: topCounts(facets.ua.counts, 50),
       series,
       events: filtered.slice(0, 500),
       sampledRows: events.length,
@@ -720,13 +773,13 @@ async function getSummary(acc: Account, f: Filters): Promise<Response> {
       sampling: {
         dataset: "firewallEventsAdaptive",
         adaptive: true,
-        rowLimitReached: events.length >= 10000,
+        rowLimitReached,
       },
       // Backward-compatible aliases; these are row counts, never estimated event totals.
       totalSampled: events.length,
       totalMatched: filtered.length,
-      truncated: events.length >= 10000,
-      range: prepared.range,
+      truncated: rowLimitReached,
+      range,
       cache: cacheState,
     },
     { headers: { "x-cache": cacheState } },
@@ -747,16 +800,7 @@ async function getSummary(acc: Account, f: Filters): Promise<Response> {
 type HttpRange = { zoneTag: string; sinceIso: string; untilIso: string };
 
 export function parseHttpRange(url: URL): HttpRange {
-  const zone = requireZone(url);
-  const now = Date.now();
-  const until = isoQueryValue(url, "until", now);
-  const since = isoQueryValue(url, "since", now - 24 * 60 * 60 * 1000);
-  validateTimeRange(since.ms, until.ms);
-  return {
-    zoneTag: zone,
-    untilIso: until.iso,
-    sinceIso: since.iso,
-  };
+  return { zoneTag: requireZone(url), ...parseTimeRange(url) };
 }
 
 // Time + zone filter as a GraphQL object literal. Values are normalized ISO strings (see above).
@@ -767,48 +811,38 @@ const httpFilter = (r: HttpRange) =>
 
 type HttpGroup = { key: string; requests: number; bytes: number };
 
+function toHttpGroups(groups: any[] | undefined, dimension: string): HttpGroup[] {
+  return (groups ?? [])
+    .map((g) => ({
+      key: String(g.dimensions?.[dimension] ?? ""),
+      requests: Math.round(g.count ?? 0),
+      bytes: Math.round(g.sum?.edgeResponseBytes ?? 0),
+    }))
+    .filter((g) => g.key !== "");
+}
+
 /**
- * One breakdown (group-by single dimension). When `optional` is true a schema mismatch on the
- * dimension (e.g. a field unavailable on the plan) degrades to an empty array instead of failing
- * the whole request, so the core breakdowns keep working.
+ * One breakdown (group-by single dimension). Best-effort: a dimension that is unavailable on the plan
+ * degrades to an empty array instead of failing the whole request, so the core breakdowns keep working.
  */
-async function httpGroupBy(
-  acc: Account,
-  r: HttpRange,
-  dimension: string,
-  opts: { limit?: number; bytes?: boolean; optional?: boolean } = {},
-): Promise<HttpGroup[]> {
-  const { limit = 30, bytes = true, optional = false } = opts;
+function httpGroupBy(acc: Account, r: HttpRange, dimension: string, limit: number): Promise<HttpGroup[]> {
   const query = /* GraphQL */ `
     query HttpGroup($zoneTag: String!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           g: httpRequestsAdaptiveGroups(filter: ${httpFilter(r)}, limit: ${limit}, orderBy: [count_DESC]) {
-            count${bytes ? "\n            sum { edgeResponseBytes }" : ""}
+            count
+            sum { edgeResponseBytes }
             dimensions { ${dimension} }
           }
         }
       }
     }
   `;
-  const run = async (): Promise<HttpGroup[]> => {
-    type Resp = { viewer: { zones: { g: any[] }[] } };
-    const data = await gql<Resp>(acc, query, { zoneTag: r.zoneTag });
-    const groups = data.viewer.zones[0]?.g ?? [];
-    return groups
-      .map((g) => ({
-        key: String(g.dimensions?.[dimension] ?? ""),
-        requests: Math.round(g.count ?? 0),
-        bytes: Math.round(g.sum?.edgeResponseBytes ?? 0),
-      }))
-      .filter((x) => x.key !== "");
-  };
-  if (!optional) return run();
-  try {
-    return await run();
-  } catch {
-    return [];
-  }
+  return bestEffort(`HTTP breakdown ${dimension}`, [], async () => {
+    const zone = await gqlZone<{ g?: any[] }>(acc, r.zoneTag, query);
+    return toHttpGroups(zone?.g, dimension);
+  });
 }
 
 type HttpSeriesPoint = { t: string; requests: number; bytes: number; visits: number };
@@ -854,27 +888,8 @@ async function httpCore(acc: Account, r: HttpRange, timeDim: string): Promise<Ht
       }
     }
   `;
-  type Resp = {
-    viewer: {
-      zones: {
-        series: any[];
-        country: any[];
-        status: any[];
-        host: any[];
-        path: any[];
-      }[];
-    };
-  };
-  const data = await gql<Resp>(acc, query, { zoneTag: r.zoneTag });
-  const zone = data.viewer.zones[0];
-  const mapGroups = (groups: any[] | undefined, dimension: string): HttpGroup[] =>
-    (groups ?? [])
-      .map((g) => ({
-        key: String(g.dimensions?.[dimension] ?? ""),
-        requests: Math.round(g.count ?? 0),
-        bytes: Math.round(g.sum?.edgeResponseBytes ?? 0),
-      }))
-      .filter((g) => g.key !== "");
+  type Resp = { series?: any[]; country?: any[]; status?: any[]; host?: any[]; path?: any[] };
+  const zone = await gqlZone<Resp>(acc, r.zoneTag, query);
   return {
     series: (zone?.series ?? []).map((g) => ({
       t: g.dimensions?.[timeDim] as string,
@@ -882,10 +897,10 @@ async function httpCore(acc: Account, r: HttpRange, timeDim: string): Promise<Ht
       bytes: Math.round(g.sum?.edgeResponseBytes ?? 0),
       visits: Math.round(g.sum?.visits ?? 0),
     })),
-    byCountry: mapGroups(zone?.country, "clientCountryName"),
-    byStatus: mapGroups(zone?.status, "edgeResponseStatus"),
-    byHost: mapGroups(zone?.host, "clientRequestHTTPHost"),
-    byPath: mapGroups(zone?.path, "clientRequestPath"),
+    byCountry: toHttpGroups(zone?.country, "clientCountryName"),
+    byStatus: toHttpGroups(zone?.status, "edgeResponseStatus"),
+    byHost: toHttpGroups(zone?.host, "clientRequestHTTPHost"),
+    byPath: toHttpGroups(zone?.path, "clientRequestPath"),
   };
 }
 
@@ -899,7 +914,7 @@ type HttpPerf = {
  * Edge/origin timing over time. These avg fields are not available on every plan/dataset version,
  * so the whole thing is best-effort: any failure returns null and the UI simply hides the panel.
  */
-async function httpPerf(acc: Account, r: HttpRange, timeDim: string): Promise<HttpPerf> {
+function httpPerf(acc: Account, r: HttpRange, timeDim: string): Promise<HttpPerf> {
   const query = /* GraphQL */ `
     query HttpPerf($zoneTag: String!) {
       viewer {
@@ -915,12 +930,9 @@ async function httpPerf(acc: Account, r: HttpRange, timeDim: string): Promise<Ht
       }
     }
   `;
-  try {
-    type Resp = { viewer: { zones: { series: any[]; overall: any[] }[] } };
-    const data = await gql<Resp>(acc, query, { zoneTag: r.zoneTag });
-    const zone = data.viewer.zones[0];
-    const groups = zone?.series ?? [];
-    const series = groups.map((g) => ({
+  return bestEffort("HTTP performance", null, async () => {
+    const zone = await gqlZone<{ series?: any[]; overall?: any[] }>(acc, r.zoneTag, query);
+    const series = (zone?.series ?? []).map((g) => ({
       t: g.dimensions?.[timeDim] as string,
       ttfbMs: (g.avg?.edgeTimeToFirstByteMs ?? null) as number | null,
       originMs: (g.avg?.originResponseDurationMs ?? null) as number | null,
@@ -932,9 +944,7 @@ async function httpPerf(acc: Account, r: HttpRange, timeDim: string): Promise<Ht
       originMs: (overall?.originResponseDurationMs ?? null) as number | null,
       series,
     };
-  } catch {
-    return null;
-  }
+  });
 }
 
 // cacheStatus dimension values that count as "served from cache" for the cached-% KPI.
@@ -950,7 +960,7 @@ type HttpLimits = {
   maxRangeSeconds: number;
 };
 
-type DatasetLimit = { notOlderThan?: number; maxDuration?: number } | null;
+type DatasetLimit = { notOlderThan?: number; maxDuration?: number } | null | undefined;
 type DatasetWindow = {
   notOlderThanSeconds: number;
   maxDurationSeconds: number;
@@ -960,6 +970,26 @@ type LimitsCacheEntry<T> = { value: T; expiresAt: number };
 const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
 const SETTINGS_FAILURE_TTL_MS = 30 * 1000;
 const httpLimitsCache = new Map<string, LimitsCacheEntry<HttpLimits>>();
+
+/**
+ * Per-zone dataset limits, memoized in the isolate. `load` returns null when Cloudflare reports no
+ * usable limit; that and any lookup failure yield `fallback`, kept only briefly so it is retried soon.
+ */
+async function cachedLimits<T>(
+  cache: Map<string, LimitsCacheEntry<T>>,
+  acc: Account,
+  zone: string,
+  fallback: T,
+  load: () => Promise<T | null>,
+): Promise<T> {
+  const cacheKey = `${await accountCacheScope(acc)}:${zone}`;
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const loaded = await bestEffort<T | null>("Dataset limits", null, load);
+  const value = loaded ?? fallback;
+  cache.set(cacheKey, { value, expiresAt: Date.now() + (loaded ? SETTINGS_CACHE_TTL_MS : SETTINGS_FAILURE_TTL_MS) });
+  return value;
+}
 
 function datasetWindow(setting: DatasetLimit): DatasetWindow {
   const notOlderThanSeconds = Number(setting?.notOlderThan) || 0;
@@ -977,17 +1007,28 @@ function fallbackDatasetWindow(seconds: number): DatasetWindow {
   return { notOlderThanSeconds: seconds, maxDurationSeconds: seconds, maxRangeSeconds: seconds };
 }
 
+function httpLimits(adaptive: DatasetWindow, hourly: DatasetWindow, daily: DatasetWindow): HttpLimits {
+  return {
+    adaptive,
+    hourly,
+    daily,
+    adaptiveMaxSeconds: adaptive.maxRangeSeconds,
+    hourlyMaxSeconds: hourly.maxRangeSeconds,
+    dailyMaxSeconds: daily.maxRangeSeconds,
+    maxRangeSeconds: Math.max(adaptive.maxRangeSeconds, hourly.maxRangeSeconds, daily.maxRangeSeconds),
+  };
+}
+
+const NO_WINDOW = fallbackDatasetWindow(0);
+const NO_HTTP_LIMITS = httpLimits(NO_WINDOW, NO_WINDOW, NO_WINDOW);
+
 // Per-zone/plan limits from the GraphQL Settings node, for the THREE datasets we read HTTP traffic
 // from, in increasing range / decreasing resolution: fine-grained `httpRequestsAdaptiveGroups` (short
 // window, full breakdowns), the hourly roll-up `httpRequests1hGroups`, and the daily roll-up
 // `httpRequests1dGroups` (retained longest — what powers Cloudflare's 30-day views). The per-dataset
 // limits decide where we switch datasets; maxRangeSeconds (the largest) is how far back the range
 // dropdown may offer. Best-effort: zeros on failure.
-async function httpLimitsSeconds(acc: Account, zone: string): Promise<HttpLimits> {
-  const cacheKey = `${await accountCacheScope(acc)}:${zone}`;
-  const cached = httpLimitsCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
-
+function httpLimitsSeconds(acc: Account, zone: string): Promise<HttpLimits> {
   const query = /* GraphQL */ `
     query HttpSettings($zoneTag: String!) {
       viewer {
@@ -1002,47 +1043,21 @@ async function httpLimitsSeconds(acc: Account, zone: string): Promise<HttpLimits
     }
   `;
   type Resp = {
-    viewer: {
-      zones: {
-        settings: {
-          httpRequestsAdaptiveGroups: DatasetLimit;
-          httpRequests1hGroups: DatasetLimit;
-          httpRequests1dGroups: DatasetLimit;
-        };
-      }[];
+    settings?: {
+      httpRequestsAdaptiveGroups?: DatasetLimit;
+      httpRequests1hGroups?: DatasetLimit;
+      httpRequests1dGroups?: DatasetLimit;
     };
   };
-  let result: HttpLimits;
-  try {
-    const data = await gql<Resp>(acc, query, { zoneTag: zone });
-    const settings = data.viewer.zones[0]?.settings;
-    const adaptive = datasetWindow(settings?.httpRequestsAdaptiveGroups ?? null);
-    const hourly = datasetWindow(settings?.httpRequests1hGroups ?? null);
-    const daily = datasetWindow(settings?.httpRequests1dGroups ?? null);
-    result = {
-      adaptive,
-      hourly,
-      daily,
-      adaptiveMaxSeconds: adaptive.maxRangeSeconds,
-      hourlyMaxSeconds: hourly.maxRangeSeconds,
-      dailyMaxSeconds: daily.maxRangeSeconds,
-      maxRangeSeconds: Math.max(adaptive.maxRangeSeconds, hourly.maxRangeSeconds, daily.maxRangeSeconds),
-    };
-  } catch {
-    const empty = fallbackDatasetWindow(0);
-    result = {
-      adaptive: empty,
-      hourly: empty,
-      daily: empty,
-      adaptiveMaxSeconds: 0,
-      hourlyMaxSeconds: 0,
-      dailyMaxSeconds: 0,
-      maxRangeSeconds: 0,
-    };
-  }
-  const ttl = result.maxRangeSeconds > 0 ? SETTINGS_CACHE_TTL_MS : SETTINGS_FAILURE_TTL_MS;
-  httpLimitsCache.set(cacheKey, { value: result, expiresAt: Date.now() + ttl });
-  return result;
+  return cachedLimits(httpLimitsCache, acc, zone, NO_HTTP_LIMITS, async () => {
+    const settings = (await gqlZone<Resp>(acc, zone, query))?.settings;
+    const limits = httpLimits(
+      datasetWindow(settings?.httpRequestsAdaptiveGroups),
+      datasetWindow(settings?.httpRequests1hGroups),
+      datasetWindow(settings?.httpRequests1dGroups),
+    );
+    return limits.maxRangeSeconds > 0 ? limits : null;
+  });
 }
 
 type WafLimit = DatasetWindow & { source: "cloudflare" | "fallback" };
@@ -1055,13 +1070,11 @@ type WafRangeInfo = {
   maxRangeSeconds: number;
   limitSource: WafLimit["source"];
 };
-const WAF_FALLBACK_SECONDS = 31 * 24 * 60 * 60;
+// Keeps the requested range unchanged when Settings is unavailable; upstream remains the authority.
+const WAF_FALLBACK_LIMIT: WafLimit = { ...fallbackDatasetWindow(MAX_ANALYTICS_RANGE_SECONDS), source: "fallback" };
 const wafLimitsCache = new Map<string, LimitsCacheEntry<WafLimit>>();
 
-async function wafLimitSeconds(acc: Account, zone: string): Promise<WafLimit> {
-  const cacheKey = `${await accountCacheScope(acc)}:${zone}`;
-  const cached = wafLimitsCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
+function wafLimitSeconds(acc: Account, zone: string): Promise<WafLimit> {
   const query = /* GraphQL */ `
     query WafSettings($zoneTag: String!) {
       viewer {
@@ -1071,20 +1084,28 @@ async function wafLimitSeconds(acc: Account, zone: string): Promise<WafLimit> {
       }
     }
   `;
-  type Resp = {
-    viewer: { zones: { settings: { firewallEventsAdaptive: DatasetLimit } }[] };
+  type Resp = { settings?: { firewallEventsAdaptive?: DatasetLimit } };
+  return cachedLimits(wafLimitsCache, acc, zone, WAF_FALLBACK_LIMIT, async () => {
+    const window = datasetWindow((await gqlZone<Resp>(acc, zone, query))?.settings?.firewallEventsAdaptive);
+    return window.maxRangeSeconds > 0 ? { ...window, source: "cloudflare" } : null;
+  });
+}
+
+// The browser anchors a range to its own clock, so by the time a request for exactly the retention
+// limit is evaluated here, its start is already slightly too old. Up to this much is treated as drift:
+// the query is still cut to what Cloudflare allows, but it is not reported as a shortened range.
+const RETENTION_BOUNDARY_TOLERANCE_MS = 60_000;
+
+/** Start of the longest part of the range that the dataset allows to be queried. */
+function clampSince(sinceMs: number, untilMs: number, window: DatasetWindow): { sinceMs: number; clamped: boolean } {
+  const earliestMs = Math.max(
+    Date.now() - window.notOlderThanSeconds * 1000,
+    untilMs - window.maxDurationSeconds * 1000,
+  );
+  return {
+    sinceMs: Math.max(sinceMs, earliestMs),
+    clamped: earliestMs - sinceMs > RETENTION_BOUNDARY_TOLERANCE_MS,
   };
-  let value: WafLimit = { ...fallbackDatasetWindow(WAF_FALLBACK_SECONDS), source: "fallback" };
-  try {
-    const data = await gql<Resp>(acc, query, { zoneTag: zone });
-    const window = datasetWindow(data.viewer.zones[0]?.settings?.firewallEventsAdaptive ?? null);
-    if (window.maxRangeSeconds > 0) value = { ...window, source: "cloudflare" };
-  } catch {
-    // Keep the request unchanged when Settings is unavailable; upstream remains the authority.
-  }
-  const ttl = value.source === "cloudflare" ? SETTINGS_CACHE_TTL_MS : SETTINGS_FAILURE_TTL_MS;
-  wafLimitsCache.set(cacheKey, { value, expiresAt: Date.now() + ttl });
-  return value;
 }
 
 async function clampWafFilters(
@@ -1093,41 +1114,23 @@ async function clampWafFilters(
 ): Promise<{ filters: Filters; range: WafRangeInfo }> {
   const limit = await wafLimitSeconds(acc, filters.zoneTag);
   const untilMs = Date.parse(filters.datetimeLeq);
-  const sinceMs = Date.parse(filters.datetimeGeq);
-  const requestedSeconds = Math.round((untilMs - sinceMs) / 1000);
-  if (limit.source === "fallback") {
-    return {
-      filters,
-      range: {
-        requestedSeconds,
-        effectiveSeconds: requestedSeconds,
-        effectiveSince: filters.datetimeGeq,
-        effectiveUntil: filters.datetimeLeq,
-        clamped: false,
-        maxRangeSeconds: limit.maxRangeSeconds,
-        limitSource: limit.source,
-      },
-    };
+  const requestedSinceMs = Date.parse(filters.datetimeGeq);
+  let effective = { sinceMs: requestedSinceMs, clamped: false };
+  if (limit.source === "cloudflare") {
+    if (untilMs <= Date.now() - limit.notOlderThanSeconds * 1000) {
+      throw new HttpError(400, "requested WAF range is outside retained data");
+    }
+    effective = clampSince(requestedSinceMs, untilMs, limit);
   }
-  const retentionCutoffMs = Date.now() - limit.notOlderThanSeconds * 1000;
-  if (untilMs < retentionCutoffMs) throw new HttpError(400, "requested WAF range is outside retained data");
-  const effectiveSinceMs = Math.max(
-    sinceMs,
-    retentionCutoffMs,
-    untilMs - limit.maxDurationSeconds * 1000,
-  );
-  const effectiveSeconds = Math.round((untilMs - effectiveSinceMs) / 1000);
-  const clamped = effectiveSinceMs > sinceMs;
+  const effectiveSince = new Date(effective.sinceMs).toISOString();
   return {
-    filters: clamped
-      ? { ...filters, datetimeGeq: new Date(effectiveSinceMs).toISOString() }
-      : filters,
+    filters: { ...filters, datetimeGeq: effectiveSince },
     range: {
-      requestedSeconds,
-      effectiveSeconds,
-      effectiveSince: new Date(effectiveSinceMs).toISOString(),
+      requestedSeconds: Math.round((untilMs - requestedSinceMs) / 1000),
+      effectiveSeconds: Math.round((untilMs - effective.sinceMs) / 1000),
+      effectiveSince,
       effectiveUntil: filters.datetimeLeq,
-      clamped,
+      clamped: effective.clamped,
       maxRangeSeconds: limit.maxRangeSeconds,
       limitSource: limit.source,
     },
@@ -1138,8 +1141,6 @@ async function clampWafFilters(
 const HTTP_ADAPTIVE_FALLBACK_SECONDS = 24 * 60 * 60;
 const HTTP_HOURLY_FALLBACK_SECONDS = 3 * 24 * 60 * 60;
 const HTTP_DAILY_FALLBACK_SECONDS = 30 * 24 * 60 * 60;
-const DAY_SECONDS = 24 * 60 * 60;
-const HTTP_RETENTION_BOUNDARY_TOLERANCE_MS = 60_000;
 
 export function alignDailyRange(r: HttpRange, effectiveSeconds: number): { range: HttpRange; calendarDays: number } {
   const calendarDays = Math.max(1, Math.ceil(effectiveSeconds / DAY_SECONDS));
@@ -1149,6 +1150,18 @@ export function alignDailyRange(r: HttpRange, effectiveSeconds: number): { range
     range: { ...r, sinceIso: new Date(startDayMs).toISOString() },
     calendarDays,
   };
+}
+
+/**
+ * Hourly roll-up rows are keyed by the start of their hour, so a query returns only the hours that
+ * START inside the range. Moving the start to the first such hour keeps the reported range and chart
+ * axis in line with the data, instead of showing a misleading zero for a skipped partial hour. A range
+ * that contains no full hour start falls back to the hour it lies in.
+ */
+export function alignHourlyRange(r: HttpRange): HttpRange {
+  const firstHourMs = Math.ceil(Date.parse(r.sinceIso) / HOUR_MS) * HOUR_MS;
+  const lastHourMs = (Math.ceil(Date.parse(r.untilIso) / HOUR_MS) - 1) * HOUR_MS;
+  return { ...r, sinceIso: new Date(Math.min(firstHourMs, lastHourMs)).toISOString() };
 }
 
 // Dispatcher: pick the dataset by how wide the requested window is, mirroring how Cloudflare's own
@@ -1175,51 +1188,42 @@ async function buildHttpStats(acc: Account, r: HttpRange) {
 
   const untilMs = Date.parse(r.untilIso);
   const sinceMs = Date.parse(r.sinceIso);
-  const requestedSeconds =
-    Number.isFinite(untilMs) && Number.isFinite(sinceMs) ? Math.max(0, Math.round((untilMs - sinceMs) / 1000)) : 0;
+  const requestedSeconds = Math.round((untilMs - sinceMs) / 1000);
   const nowMs = Date.now();
   const candidates: { tier: "adaptive" | "hourly" | "daily"; window: DatasetWindow }[] = [
     { tier: "adaptive", window: adaptive },
     { tier: "hourly", window: hourly },
     { tier: "daily", window: daily },
   ];
-  const supports = ({ window }: (typeof candidates)[number]) =>
-    requestedSeconds <= window.maxDurationSeconds &&
-    sinceMs >= nowMs - window.notOlderThanSeconds * 1000 - HTTP_RETENTION_BOUNDARY_TOLERANCE_MS &&
-    untilMs > nowMs - window.notOlderThanSeconds * 1000;
-  let selected = candidates.find(supports);
-  let clamped = false;
-  if (!selected) {
-    const eligible = candidates
-      .filter(({ window }) => untilMs > nowMs - window.notOlderThanSeconds * 1000)
-      .sort((a, b) => b.window.notOlderThanSeconds - a.window.notOlderThanSeconds);
-    selected = eligible[0];
-    if (!selected) throw new HttpError(400, "requested HTTP range is outside retained data");
-  }
-  const earliestMs = Math.max(
-    nowMs - selected.window.notOlderThanSeconds * 1000,
-    untilMs - selected.window.maxDurationSeconds * 1000,
-  );
-  if (earliestMs > sinceMs) {
-    r = { ...r, sinceIso: new Date(earliestMs).toISOString() };
-    clamped = true;
-  }
-  const tier = selected.tier;
-  let effectiveSeconds = Math.max(0, Math.round((untilMs - Date.parse(r.sinceIso)) / 1000));
+  // Datasets that still retain at least the end of the range.
+  const eligible = candidates.filter(({ window }) => untilMs > nowMs - window.notOlderThanSeconds * 1000);
+  const selected =
+    eligible.find(({ window }) =>
+      requestedSeconds <= window.maxDurationSeconds &&
+      sinceMs >= nowMs - window.notOlderThanSeconds * 1000 - RETENTION_BOUNDARY_TOLERANCE_MS) ??
+    eligible.sort((a, b) => b.window.notOlderThanSeconds - a.window.notOlderThanSeconds)[0];
+  if (!selected) throw new HttpError(400, "requested HTTP range is outside retained data");
+
+  const { tier } = selected;
+  const effective = clampSince(sinceMs, untilMs, selected.window);
+  const { clamped } = effective;
+  r = { ...r, sinceIso: new Date(effective.sinceMs).toISOString() };
+  let effectiveSeconds = Math.round((untilMs - effective.sinceMs) / 1000);
   let calendarDays: number | null = null;
   if (tier === "daily") {
     const aligned = alignDailyRange(r, effectiveSeconds);
     r = aligned.range;
     calendarDays = aligned.calendarDays;
     effectiveSeconds = calendarDays * DAY_SECONDS;
+  } else if (tier === "hourly") {
+    r = alignHourlyRange(r);
+    effectiveSeconds = Math.round((untilMs - Date.parse(r.sinceIso)) / 1000);
   }
 
   const body =
     tier === "adaptive"
-      ? await buildHttpStatsAdaptive(acc, r)
-      : tier === "hourly"
-        ? await buildHttpStatsRollup(acc, r, "httpRequests1hGroups", HOURLY_CONVENTIONS)
-        : await buildHttpStatsRollup(acc, r, "httpRequests1dGroups", DAILY_CONVENTIONS);
+      ? await buildHttpStatsAdaptive(acc, r, hourly)
+      : await buildHttpStatsRollup(acc, r, tier === "hourly" ? HOURLY_ROLLUP : DAILY_ROLLUP);
   return {
     ...body,
     dataset: tier,
@@ -1236,19 +1240,27 @@ async function buildHttpStats(acc: Account, r: HttpRange) {
 }
 
 // Short windows: fine-grained adaptive dataset, scoped to eyeball, with every breakdown.
-async function buildHttpStatsAdaptive(acc: Account, r: HttpRange) {
+async function buildHttpStatsAdaptive(acc: Account, r: HttpRange, hourly: DatasetWindow) {
   // Minute resolution for short windows, hourly otherwise — both are always-available time dimensions.
   const hours = (Date.parse(r.untilIso) - Date.parse(r.sinceIso)) / 3_600_000;
   const timeDim = hours <= 2 ? "datetimeMinute" : "datetimeHour";
 
+  // The content-type roll-up has whole-hour resolution. Include the hour in which the range starts:
+  // skipping it would leave a one-hour range with only the minutes since the last full hour.
+  const firstHourMs = Math.floor(Date.parse(r.sinceIso) / HOUR_MS) * HOUR_MS;
+  const contentTypeRange = {
+    ...r,
+    sinceIso: new Date(clampSince(firstHourMs, Date.parse(r.untilIso), hourly).sinceMs).toISOString(),
+  };
+
   // Core breakdowns must succeed (they back the primary charts); the rest are best-effort.
   const [core, byContentType, byHttpVersion, byCacheStatus, perf] = await Promise.all([
     httpCore(acc, r, timeDim),
-    // Content type is NOT a dimension on httpRequestsAdaptiveGroups — Cloudflare only exposes it via
-    // the roll-up `contentTypeMap` (same as their own dashboard). Pull it from httpRequests1hGroups.
-    rollupMap(acc, r, "httpRequests1hGroups", ROLLUP_DATETIME_CONV, "contentTypeMap", "edgeResponseContentTypeName", 30),
-    httpGroupBy(acc, r, "clientRequestHTTPProtocol", { limit: 20, bytes: false, optional: true }),
-    httpGroupBy(acc, r, "cacheStatus", { limit: 20, optional: true }),
+    // Grouping httpRequestsAdaptiveGroups by content type returned no data in practice, so it comes
+    // from the roll-up `contentTypeMap`, the same source as Cloudflare's own dashboard.
+    rollupMap(acc, contentTypeRange, HOURLY_ROLLUP, "contentTypeMap", "edgeResponseContentTypeName", 30),
+    httpGroupBy(acc, r, "clientRequestHTTPProtocol", 20),
+    httpGroupBy(acc, r, "cacheStatus", 20),
     httpPerf(acc, r, timeDim),
   ]);
   const { series, byCountry, byStatus, byHost, byPath } = core;
@@ -1290,32 +1302,23 @@ async function buildHttpStatsAdaptive(acc: Account, r: HttpRange) {
 // Roll-up datasets (httpRequests1hGroups hourly, httpRequests1dGroups daily). `count` is N/A on
 // roll-up tables, so requests come from sum.requests and breakdowns from the pre-aggregated *Map
 // fields. Per-path / per-host / performance aren't in the roll-up, so those return empty (the UI
-// hides those panels). The time dimension + filter key differ by dataset/schema version, so each
-// builder is given the conventions to try; `dateOnly` trims the filter value to YYYY-MM-DD (the daily
-// dataset filters on a Date, not a DateTime).
-type RollupConv = { dim: string; filterKey: string; dateOnly: boolean };
-// Classic roll-up tables (httpRequests1hGroups / 1mGroups) filter on `datetime_geq/leq` with the
-// `datetime` dimension — confirmed by Cloudflare's own prometheus-exporter. Used as the primary
-// convention and for the adaptive view's content-type lookup (which has no adaptive dimension).
-const ROLLUP_DATETIME_CONV: RollupConv = { dim: "datetime", filterKey: "datetime", dateOnly: false };
-const HOURLY_CONVENTIONS: RollupConv[] = [
-  ROLLUP_DATETIME_CONV,
-  { dim: "datetimeHour", filterKey: "datetimeHour", dateOnly: false },
-];
-const DAILY_CONVENTIONS: RollupConv[] = [{ dim: "date", filterKey: "date", dateOnly: true }];
+// hides those panels). Each dataset has one time dimension, which is also its filter key; the daily
+// one is a Date (YYYY-MM-DD), not a DateTime.
+type Rollup = { dataset: string; timeDim: "datetime" | "date" };
+const HOURLY_ROLLUP: Rollup = { dataset: "httpRequests1hGroups", timeDim: "datetime" };
+const DAILY_ROLLUP: Rollup = { dataset: "httpRequests1dGroups", timeDim: "date" };
 
-const rollupFilter = (r: HttpRange, conv: RollupConv) => {
-  const v = (iso: string) => (conv.dateOnly ? iso.slice(0, 10) : iso);
-  return `{ ${conv.filterKey}_geq: "${v(r.sinceIso)}", ${conv.filterKey}_leq: "${v(r.untilIso)}" }`;
+const rollupFilter = (r: HttpRange, { timeDim }: Rollup) => {
+  const v = (iso: string) => (timeDim === "date" ? iso.slice(0, 10) : iso);
+  return `{ ${timeDim}_geq: "${v(r.sinceIso)}", ${timeDim}_leq: "${v(r.untilIso)}" }`;
 };
 
 // One pre-aggregated breakdown map (e.g. countryMap) summed across all timeslots. Best-effort — a
-// schema mismatch on the map/field name returns [] so the rest of the roll-up view keeps working.
-async function rollupMap(
+// failure returns [] so the rest of the view keeps working.
+function rollupMap(
   acc: Account,
   r: HttpRange,
-  dataset: string,
-  conv: RollupConv,
+  rollup: Rollup,
   mapNode: string,
   keyField: string,
   limit: number,
@@ -1324,19 +1327,17 @@ async function rollupMap(
     query RollupMap($zoneTag: String!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
-          g: ${dataset}(filter: ${rollupFilter(r, conv)}, limit: 1000) {
+          g: ${rollup.dataset}(filter: ${rollupFilter(r, rollup)}, limit: 1000) {
             sum { ${mapNode} { ${keyField} requests } }
           }
         }
       }
     }
   `;
-  try {
-    type Resp = { viewer: { zones: { g: any[] }[] } };
-    const data = await gql<Resp>(acc, query, { zoneTag: r.zoneTag });
-    const groups = data.viewer.zones[0]?.g ?? [];
+  return bestEffort(`HTTP roll-up ${mapNode}`, [], async () => {
+    const zone = await gqlZone<{ g?: any[] }>(acc, r.zoneTag, query);
     const m = new Map<string, number>();
-    for (const g of groups) {
+    for (const g of zone?.g ?? []) {
       for (const e of (g.sum?.[mapNode] ?? []) as any[]) {
         const k = String(e?.[keyField] ?? "");
         if (k === "") continue;
@@ -1347,56 +1348,50 @@ async function rollupMap(
       .map(([key, requests]) => ({ key, requests, bytes: 0 }))
       .sort((a, b) => b.requests - a.requests)
       .slice(0, limit);
-  } catch {
-    return [];
-  }
+  });
 }
 
-async function buildHttpStatsRollup(acc: Account, r: HttpRange, dataset: string, conventions: RollupConv[]) {
-  // The time dimension + filter key differ by dataset/schema version — try the candidates and reuse
-  // whichever worked for the breakdown queries.
-  let series: { t: string; requests: number; bytes: number; cached: number }[] = [];
-  let uniqueIps: number | null = null;
-  let conv: RollupConv | null = null;
-  let lastErr: unknown = null;
-  for (const c of conventions) {
-    const query = /* GraphQL */ `
-      query RollupSeries($zoneTag: String!) {
-        viewer {
-          zones(filter: { zoneTag: $zoneTag }) {
-            series: ${dataset}(filter: ${rollupFilter(r, c)}, limit: 1000, orderBy: [${c.dim}_ASC]) {
-              dimensions { ${c.dim} }
-              sum { requests bytes cachedRequests }
-            }
-            total: ${dataset}(filter: ${rollupFilter(r, c)}, limit: 1) {
-              uniq { uniques }
-            }
+async function rollupSeries(acc: Account, r: HttpRange, rollup: Rollup) {
+  const { dataset, timeDim } = rollup;
+  const query = /* GraphQL */ `
+    query RollupSeries($zoneTag: String!) {
+      viewer {
+        zones(filter: { zoneTag: $zoneTag }) {
+          series: ${dataset}(filter: ${rollupFilter(r, rollup)}, limit: 1000, orderBy: [${timeDim}_ASC]) {
+            dimensions { ${timeDim} }
+            sum { requests bytes cachedRequests }
+          }
+          total: ${dataset}(filter: ${rollupFilter(r, rollup)}, limit: 1) {
+            uniq { uniques }
           }
         }
       }
-    `;
-    try {
-      type Resp = { viewer: { zones: { series: any[]; total: any[] }[] } };
-      const data = await gql<Resp>(acc, query, { zoneTag: r.zoneTag });
-      const zone = data.viewer.zones[0];
-      const groups = zone?.series ?? [];
-      series = groups.map((g) => ({
-        t: g.dimensions?.[c.dim] as string,
-        requests: Number(g.sum?.requests) || 0,
-        bytes: Number(g.sum?.bytes) || 0,
-        cached: Number(g.sum?.cachedRequests) || 0,
-      }));
-      const rawUniques = zone?.total?.[0]?.uniq?.uniques;
-      uniqueIps = rawUniques == null ? null : Number(rawUniques) || 0;
-      conv = c;
-      break;
-    } catch (e) {
-      lastErr = e;
     }
-  }
-  if (!conv) throw lastErr ?? new HttpError(502, "roll-up query failed");
+  `;
+  const zone = await gqlZone<{ series?: any[]; total?: any[] }>(acc, r.zoneTag, query);
+  const uniques = zone?.total?.[0]?.uniq?.uniques;
+  return {
+    uniqueIps: uniques == null ? null : Number(uniques) || 0,
+    points: (zone?.series ?? []).map((g) => ({
+      t: g.dimensions?.[timeDim] as string,
+      requests: Number(g.sum?.requests) || 0,
+      bytes: Number(g.sum?.bytes) || 0,
+      cached: Number(g.sum?.cachedRequests) || 0,
+    })),
+  };
+}
 
-  const totals = series.reduce(
+async function buildHttpStatsRollup(acc: Account, r: HttpRange, rollup: Rollup) {
+  // The series must succeed (it backs the KPIs and the primary chart); the breakdowns are best-effort.
+  const [{ points, uniqueIps }, byCountry, byStatus, byContentType, byHttpVersion] = await Promise.all([
+    rollupSeries(acc, r, rollup),
+    rollupMap(acc, r, rollup, "countryMap", "clientCountryName", 50),
+    rollupMap(acc, r, rollup, "responseStatusMap", "edgeResponseStatus", 50),
+    rollupMap(acc, r, rollup, "contentTypeMap", "edgeResponseContentTypeName", 30),
+    rollupMap(acc, r, rollup, "clientHTTPVersionMap", "clientHTTPProtocol", 20),
+  ]);
+
+  const totals = points.reduce(
     (a, s) => {
       a.requests += s.requests;
       a.bytes += s.bytes;
@@ -1413,16 +1408,9 @@ async function buildHttpStatsRollup(acc: Account, r: HttpRange, dataset: string,
       ]
     : [];
 
-  const [byCountry, byStatus, byContentType, byHttpVersion] = await Promise.all([
-    rollupMap(acc, r, dataset, conv, "countryMap", "clientCountryName", 50),
-    rollupMap(acc, r, dataset, conv, "responseStatusMap", "edgeResponseStatus", 50),
-    rollupMap(acc, r, dataset, conv, "contentTypeMap", "edgeResponseContentTypeName", 30),
-    rollupMap(acc, r, dataset, conv, "clientHTTPVersionMap", "clientHTTPProtocol", 20),
-  ]);
-
   return {
-    timeDim: conv.dim,
-    series: series.map(({ t, requests, bytes }) => ({ t, requests, bytes })),
+    timeDim: rollup.timeDim,
+    series: points.map(({ t, requests, bytes }) => ({ t, requests, bytes })),
     byCountry,
     byStatus,
     byHost: [] as HttpGroup[],
@@ -1437,13 +1425,12 @@ async function buildHttpStatsRollup(acc: Account, r: HttpRange, dataset: string,
 
 async function getHttpStats(acc: Account, url: URL): Promise<Response> {
   const r = parseHttpRange(url);
-  const keyUrl = new URL("https://waf-cache.internal/v2/http-stats");
-  keyUrl.searchParams.set("account", acc.accountId);
-  keyUrl.searchParams.set("scope", await accountCacheScope(acc));
-  keyUrl.searchParams.set("zone", r.zoneTag);
-  keyUrl.searchParams.set("from", r.sinceIso);
-  keyUrl.searchParams.set("to", r.untilIso);
-  const { value: payload, cacheState } = await cachedAnalytics(keyUrl, () => buildHttpStats(acc, r));
+  const { value: payload, cacheState } = await cachedAnalytics(
+    acc,
+    "http-stats",
+    { zone: r.zoneTag, from: r.sinceIso, to: r.untilIso },
+    () => buildHttpStats(acc, r),
+  );
   return json({ ...payload, cache: cacheState }, { headers: { "x-cache": cacheState } });
 }
 

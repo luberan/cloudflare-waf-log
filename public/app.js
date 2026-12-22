@@ -1,5 +1,5 @@
 const $ = (s) => document.querySelector(s);
-const state = { actions: new Set(), charts: {}, tab: 'waf', httpLimits: {}, wafLimits: {}, rangeSel: { waf: '24', http: '24' }, queryWindows: {} };
+const state = { actions: new Set(), charts: {}, tab: 'waf', httpLimits: {}, wafLimits: {}, rangeSel: { waf: '24', http: '24' }, queryWindows: {}, incompleteAccounts: [], wafLoading: false, exporting: false };
 let loadSeq = 0;
 let zonesSeq = 0;
 let rangeSeq = 0;
@@ -74,8 +74,22 @@ function buildBaseQuery() {
   return p.toString();
 }
 
-function showError(msg) { const e = $('#error'); if (msg) { e.textContent = msg; e.style.display = 'block'; } else e.style.display = 'none'; }
-function showWarn(msg) { const e = $('#warn'); if (msg) { e.textContent = msg; e.style.display = 'block'; } else e.style.display = 'none'; }
+function showMessage(selector, msg) {
+  const e = $(selector);
+  e.textContent = msg || '';
+  e.style.display = msg ? 'block' : 'none';
+}
+function showError(msg) { showMessage('#error', msg); }
+function showWarn(msg) { showMessage('#warn', msg); }
+
+function notes(...items) { return items.filter(Boolean).join('  '); }
+
+// Shown with every load: an account that misses a secret is otherwise simply absent from the list.
+function incompleteAccountsNote() {
+  return state.incompleteAccounts.length
+    ? `Not listed, because a LABEL, ACCOUNT or TOKEN secret is missing: ${state.incompleteAccounts.join(', ')}.`
+    : '';
+}
 
 // ── Facet (multi-select) helpers ────────────────────────────────────────────
 // Path and User-Agent use one exact value per line because commas are valid data;
@@ -90,6 +104,13 @@ function normalizeFilterValue(inputId, value) {
   return normalized;
 }
 
+const FILTER_INPUTS = ['hostFilter','pathFilter','ruleFilter','countryFilter','asnFilter','uaFilter'];
+
+// Events without a value are counted under a placeholder key, which cannot be used as a filter.
+function isFilterable(value) {
+  return value !== undefined && value !== null && value !== '' && value !== '(unknown)';
+}
+
 function parseFilterSet(inputId) {
   const exactLines = inputId === 'pathFilter' || inputId === 'uaFilter';
   const separator = exactLines ? /\r?\n/ : /[,\r\n]+/;
@@ -101,7 +122,7 @@ function writeFilterSet(inputId, set) {
   $('#'+inputId).value = [...set].join(exactLines ? '\n' : ',');
 }
 function toggleFilter(inputId, value) {
-  if (value === undefined || value === null || value === '' || value === '?' || value === '(unknown)') return;
+  if (!isFilterable(value)) return;
   const normalized = normalizeFilterValue(inputId, value);
   const set = parseFilterSet(inputId);
   if (set.has(normalized)) set.delete(normalized); else set.add(normalized);
@@ -111,11 +132,7 @@ function toggleFilter(inputId, value) {
   load(false);
 }
 function updateFiltersBadge() {
-  const ids = ['hostFilter','pathFilter','ruleFilter','countryFilter','asnFilter','uaFilter'];
-  let n = 0;
-  for (const id of ids) {
-    n += parseFilterSet(id).size;
-  }
+  const n = FILTER_INPUTS.reduce((sum, id) => sum + parseFilterSet(id).size, 0);
   const b = $('#filtersActiveCount');
   if (n > 0) { b.textContent = n; b.style.display = 'inline-block'; }
   else { b.style.display = 'none'; }
@@ -151,20 +168,33 @@ function describeChart(canvasId, title, labels, values, formatter = fmtNum) {
   $('#'+canvasId).setAttribute('aria-label', details.length ? `${title}. ${details.join('; ')}` : `${title}. No data.`);
 }
 
+// Re-rendering replaces the control that was just activated. Give the focus back to its successor, so
+// that keyboard users can toggle several values without starting over from the top of the page.
+function renderKeepingFocus(container, render) {
+  const focusedKey = container.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
+  render();
+  if (focusedKey === undefined) return;
+  [...container.querySelectorAll('[data-key]')].find(element => element.dataset.key === focusedKey)?.focus();
+}
+
 function renderChartControls(canvasId, labels, values, onPick, active) {
   const container = $('#'+canvasId+'Controls');
-  if (!container) return;
-  container.replaceChildren();
-  if (!onPick) return;
-  labels.forEach((label, index) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'chip';
-    button.textContent = `${label} (${fmtNum(values[index])})`;
-    button.setAttribute('aria-pressed', String(active?.has(label) || false));
-    button.addEventListener('click', () => onPick(label));
-    container.appendChild(button);
+  if (!container || !onPick) return;
+  renderKeepingFocus(container, () => {
+    container.replaceChildren(...labels.flatMap((label, index) =>
+      isFilterable(label) ? [chartControl(label, values[index], onPick, active)] : []));
   });
+}
+
+function chartControl(label, value, onPick, active) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'chip';
+  button.dataset.key = label;
+  button.textContent = `${label} (${fmtNum(value)})`;
+  button.setAttribute('aria-pressed', String(active?.has(label) || false));
+  button.addEventListener('click', () => onPick(label));
+  return button;
 }
 
 function barChart(canvasId, labels, values, colors, onPick, active) {
@@ -201,13 +231,9 @@ function barChart(canvasId, labels, values, colors, onPick, active) {
   if (onPick) {
     // Native click listener for the tick label area (Chart.js onClick is unreliable here)
     const canvas = chart.canvas;
-    // Remove any previous listener attached by an earlier render — otherwise
-    // each redraw stacks another handler that still closes over a stale chart
-    // (with stale labels from a previous zone/filter), causing flicker and
-    // unrelated values being toggled.
-    if (canvas._tickClickHandler) {
-      canvas.removeEventListener('click', canvas._tickClickHandler);
-    }
+    // destroyChart() removes this listener again — otherwise each redraw would stack
+    // another handler that still closes over a stale chart (with stale labels from a
+    // previous zone/filter), causing flicker and unrelated values being toggled.
     const handler = (e) => {
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -286,12 +312,37 @@ function timeSeries(canvasId, series, range) {
   });
 }
 
-function bindToggleRows(tbody, onActivate) {
-  tbody.querySelectorAll('tr').forEach(tr => {
-    tr.tabIndex = 0;
-    tr.setAttribute('role', 'button');
-    tr.setAttribute('aria-pressed', String(tr.classList.contains('active')));
-    const activate = () => onActivate(tr);
+function truncateText(text, max) {
+  return text.length > max ? text.slice(0, max) + '…' : text;
+}
+
+const FACET_TABLES = {
+  rule: { table: '#tblRules', input: 'ruleFilter', limit: 30, cells: r => `<td>${escapeHtml(r.key)}</td>` },
+  path: { table: '#tblPaths', input: 'pathFilter', limit: 50, cells: r => textCell(r.key, 100) },
+  asn: { table: '#tblAsn', input: 'asnFilter', limit: 50, cells: r => `<td>AS${escapeHtml(r.key)}</td>${textCell(r.label || '', 60)}` },
+  ua: { table: '#tblUa', input: 'uaFilter', limit: 50, cells: r => textCell(r.key, 120) },
+};
+
+function textCell(text, max) {
+  return `<td title="${escapeHtml(text)}">${escapeHtml(truncateText(text, max))}</td>`;
+}
+
+// One table whose rows toggle a filter value. Rows without a filterable value stay plain text.
+function renderFacetTable(name, rows) {
+  const { table, input, limit, cells } = FACET_TABLES[name];
+  const active = parseFilterSet(input);
+  const tbody = $(table + ' tbody');
+  renderKeepingFocus(tbody, () => {
+    tbody.innerHTML = rows.slice(0, limit).map(r => {
+      const content = `${cells(r)}<td class="num">${fmtNum(r.count)}</td>`;
+      const cls = active.has(r.key) ? 'active' : (active.size ? 'inactive' : '');
+      if (!isFilterable(r.key)) return `<tr class="${cls}">${content}</tr>`;
+      const key = escapeHtml(r.key);
+      return `<tr class="row-toggle ${cls}" data-key="${key}" data-${name}="${key}" role="button" tabindex="0" aria-pressed="${active.has(r.key)}">${content}</tr>`;
+    }).join('');
+  });
+  tbody.querySelectorAll('.row-toggle').forEach(tr => {
+    const activate = () => toggleFilter(input, tr.dataset.key);
     tr.addEventListener('click', activate);
     tr.addEventListener('keydown', event => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -302,56 +353,10 @@ function bindToggleRows(tbody, onActivate) {
   });
 }
 
-function renderRulesTable(rows) {
-  const active = parseFilterSet('ruleFilter');
-  const any = active.size > 0;
-  const tbody = $('#tblRules tbody');
-  tbody.innerHTML = rows.slice(0, 30).map(r => {
-    const isActive = active.has(r.key);
-    const cls = isActive ? 'active' : (any ? 'inactive' : '');
-    return `<tr class="row-toggle ${cls}" data-rule="${escapeHtml(r.key)}"><td>${escapeHtml(r.key)}</td><td class="num">${r.count}</td></tr>`;
-  }).join('');
-  bindToggleRows(tbody, tr => toggleFilter('ruleFilter', tr.dataset.rule));
-}
-
-function renderPathsTable(rows) {
-  const active = parseFilterSet('pathFilter');
-  const any = active.size > 0;
-  const tbody = $('#tblPaths tbody');
-  tbody.innerHTML = rows.slice(0, 50).map(r => {
-    const isActive = active.has(r.key);
-    const cls = isActive ? 'active' : (any ? 'inactive' : '');
-    return `<tr class="row-toggle ${cls}" data-path="${escapeHtml(r.key)}"><td title="${escapeHtml(r.key)}">${escapeHtml(r.key.length > 100 ? r.key.slice(0,100)+'…' : r.key)}</td><td class="num">${r.count}</td></tr>`;
-  }).join('');
-  bindToggleRows(tbody, tr => toggleFilter('pathFilter', tr.dataset.path));
-}
-
-function renderAsnTable(rows) {
-  const active = parseFilterSet('asnFilter');
-  const any = active.size > 0;
-  const tbody = $('#tblAsn tbody');
-  tbody.innerHTML = rows.slice(0, 50).map(r => {
-    const isActive = active.has(r.key);
-    const cls = isActive ? 'active' : (any ? 'inactive' : '');
-    return `<tr class="row-toggle ${cls}" data-asn="${escapeHtml(r.key)}"><td>AS${escapeHtml(r.key)}</td><td title="${escapeHtml(r.label||'')}">${escapeHtml((r.label||'').slice(0,60))}</td><td class="num">${r.count}</td></tr>`;
-  }).join('');
-  bindToggleRows(tbody, tr => toggleFilter('asnFilter', tr.dataset.asn));
-}
-
-function renderUaTable(rows) {
-  const active = parseFilterSet('uaFilter');
-  const any = active.size > 0;
-  const tbody = $('#tblUa tbody');
-  tbody.innerHTML = rows.slice(0, 50).map(r => {
-    const isActive = active.has(r.key);
-    const cls = isActive ? 'active' : (any ? 'inactive' : '');
-    return `<tr class="row-toggle ${cls}" data-ua="${escapeHtml(r.key)}"><td title="${escapeHtml(r.key)}">${escapeHtml(r.key.length > 120 ? r.key.slice(0,120)+'…' : r.key)}</td><td class="num">${r.count}</td></tr>`;
-  }).join('');
-  bindToggleRows(tbody, tr => toggleFilter('uaFilter', tr.dataset.ua));
-}
-
-function renderEvents(events) {
-  $('#eventsCount').textContent = `(${events.length})`;
+function renderEvents(events, total) {
+  $('#eventsCount').textContent = total > events.length
+    ? `(latest ${fmtNum(events.length)} of ${fmtNum(total)})`
+    : `(${fmtNum(events.length)})`;
   const tbody = $('#tblEvents tbody');
   tbody.innerHTML = events.map(e => `
     <tr>
@@ -362,7 +367,7 @@ function renderEvents(events) {
       <td>${escapeHtml(e.clientIP||'')}</td>
       <td title="${escapeHtml(e.clientASNDescription||'')}">AS${escapeHtml(e.clientAsn ?? 0)}</td>
       <td>${escapeHtml(e.clientRequestHTTPHost||'')}</td>
-      <td title="${escapeHtml(e.clientRequestPath||'')}">${escapeHtml((e.clientRequestPath||'').slice(0,60))}</td>
+      ${textCell(e.clientRequestPath||'', 60)}
       <td>${escapeHtml(e.clientRequestHTTPMethodName||'')}</td>
       <td>${escapeHtml(e.ruleId||'')}</td>
       <td>${escapeHtml(e.rayName||'')}</td>
@@ -385,7 +390,7 @@ async function loadZones() {
   try {
     const { zones } = await api('/api/zones?account=' + encodeURIComponent(acc));
     if (seq !== zonesSeq || $('#account').value !== acc) return;
-    if (!zones.length) { $('#zone').innerHTML = ''; showError('Account has no zones, or the token is missing Zone: Read.'); return; }
+    if (!zones.length) { showError('Account has no zones, or the token is missing Zone: Read.'); return; }
     $('#zone').innerHTML = zones.map(z => `<option value="${escapeHtml(z.id)}">${escapeHtml(z.name)} (${escapeHtml(z.plan||'?')})</option>`).join('');
     $('#zone').disabled = false;
     $('#range').disabled = false;
@@ -393,18 +398,24 @@ async function loadZones() {
   } catch (e) { if (seq === zonesSeq) showError(e.message); }
 }
 
+function updateExportButton() {
+  $('#exportCsv').disabled = !$('#zone').value || state.exporting || state.wafLoading;
+}
+
 async function load(refreshWindow = true) {
   if (!$('#zone').value) return;
   const seq = ++loadSeq;
   if (refreshWindow) delete state.queryWindows.waf;
-  showError(''); showWarn(''); $('#refresh').disabled = true; $('#exportCsv').disabled = true;
+  showError(''); showWarn(''); $('#refresh').disabled = true;
+  state.wafLoading = true;
+  updateExportButton();
+  updateFiltersBadge();
   const t0 = performance.now();
   try {
     const q = buildQuery();
     const summary = await api('/api/stats?'+q);
     if (seq !== loadSeq) return; // superseded by a newer load()
     showTiming(t0, summary.cache);
-    const events = { events: summary.events || [] };
     if (summary.range && summary.range.maxRangeSeconds) {
       const key = $('#account').value + '|' + $('#zone').value;
       const maxH = Math.max(1, Math.floor(summary.range.maxRangeSeconds / 3600));
@@ -423,37 +434,34 @@ async function load(refreshWindow = true) {
     timeSeries('chartSeries', summary.series, summary.range);
     doughnut('chartAction', summary.byAction.map(r=>r.key), summary.byAction.map(r=>r.count),
       summary.byAction.map(r => ACTION_COLOR[r.key] || '#888'));
-    const countryKeys = summary.byCountry.slice(0,15).map(r=>r.key||'?');
+    const countryKeys = summary.byCountry.slice(0,15).map(r=>r.key);
     const activeCountry = parseFilterSet('countryFilter');
     barChart('chartCountry', countryKeys, summary.byCountry.slice(0,15).map(r=>r.count),
       barColors(countryKeys, activeCountry, '#3498db'), (label) => toggleFilter('countryFilter', label), activeCountry);
-    const hostKeys = summary.byHost.slice(0,15).map(r=>r.key||'?');
+    const hostKeys = summary.byHost.slice(0,15).map(r=>r.key);
     const activeHost = parseFilterSet('hostFilter');
     barChart('chartHost', hostKeys, summary.byHost.slice(0,15).map(r=>r.count),
       barColors(hostKeys, activeHost, '#3498db'), (label) => toggleFilter('hostFilter', label), activeHost);
     doughnut('chartSource', summary.bySource.map(r=>r.key), summary.bySource.map(r=>r.count), PALETTE);
-    renderRulesTable(summary.byRule);
-    renderPathsTable(summary.byPath || []);
-    renderAsnTable(summary.byAsn || []);
-    renderUaTable(summary.byUserAgent || []);
-    renderEvents(events.events);
-    updateFiltersBadge();
-    const notes = ['Cloudflare may adaptively sample WAF event logs. Counts show returned log rows, not estimated event totals.'];
-    if (summary.sampling?.rowLimitReached || summary.truncated) {
-      const n = (summary.sampledRows ?? summary.totalSampled ?? 0).toLocaleString('en-US');
-      notes.push(`The response also reached its ${n}-row limit, so older sampled rows are omitted.`);
-    }
-    if (summary.range?.clamped) {
-      notes.push(`Range limited to the most recent ${fmtDuration(summary.range.effectiveSeconds)} for this zone.`);
-    }
-    if (summary.range?.limitSource === 'fallback') {
-      notes.push('The zone limit lookup was unavailable; the requested range was sent unchanged.');
-    }
-    showWarn(notes.join('  '));
+    renderFacetTable('rule', summary.byRule || []);
+    renderFacetTable('path', summary.byPath || []);
+    renderFacetTable('asn', summary.byAsn || []);
+    renderFacetTable('ua', summary.byUserAgent || []);
+    renderEvents(summary.events || [], total);
+    showWarn(notes(
+      'Cloudflare may adaptively sample WAF event logs. Counts show returned log rows, not estimated event totals.',
+      summary.sampling?.rowLimitReached &&
+        `The response also reached its ${fmtNum(summary.sampledRows)}-row limit, so older sampled rows are omitted.`,
+      summary.range?.clamped &&
+        `Range limited to the most recent ${fmtDuration(summary.range.effectiveSeconds)} for this zone.`,
+      summary.range?.limitSource === 'fallback' &&
+        'The zone limit lookup was unavailable; the requested range was sent unchanged.',
+      incompleteAccountsNote(),
+    ));
   } catch (e) {
     if (seq === loadSeq) { clearDashboard(); showError(e.message); }
   } finally {
-    if (seq === loadSeq) { $('#refresh').disabled = false; $('#exportCsv').disabled = false; }
+    if (seq === loadSeq) { $('#refresh').disabled = false; state.wafLoading = false; updateExportButton(); }
   }
 }
 
@@ -488,8 +496,8 @@ function statusClass(code) {
 }
 function togglePanel(id, show) { const el = $('#'+id); if (el) el.style.display = show ? '' : 'none'; }
 
-// Re-flow the HTTP breakdown panels by view. Short (adaptive) view packs cache / content / version /
-// by-status-class into one row of quarters. Long (roll-up) view — where hostnames, paths and
+// Re-flow the HTTP breakdown panels by view. Short (adaptive) view keeps the document order: two rows
+// of thirds, then paths and status codes as halves. Long (roll-up) view — where hostnames, paths and
 // performance are hidden — arranges the remaining breakdowns into two rows of thirds, reordering via
 // CSS `order` so "status codes" sits next to top countries + cache (col classes keep it responsive).
 function layoutHttpPanels(long) {
@@ -571,7 +579,7 @@ function renderHttpStatusDoughnut(byStatus) {
 
 function renderHttpPaths(rows) {
   $('#tblHttpPaths tbody').innerHTML = rows.slice(0, 50).map(r =>
-    `<tr><td title="${escapeHtml(r.key)}">${escapeHtml(r.key.length > 100 ? r.key.slice(0,100)+'…' : r.key)}</td><td class="num">${fmtNum(r.requests)}</td><td class="num">${fmtBytes(r.bytes)}</td></tr>`
+    `<tr>${textCell(r.key, 100)}<td class="num">${fmtNum(r.requests)}</td><td class="num">${fmtBytes(r.bytes)}</td></tr>`
   ).join('');
 }
 
@@ -649,11 +657,14 @@ async function loadHttp() {
       perfChart('chartHttpPerf', d.perf.series || [], d.timeDim, d.range);
     }
 
-    const notes = [];
-    if (d.range && d.range.clamped) notes.push('Range limited to the most recent ' + fmtDuration(d.range.effectiveSeconds) + ' (plan limit for this zone).');
-    if (d.dataset && d.dataset !== 'adaptive') notes.push('Long-range view uses Cloudflare\u2019s ' + (d.dataset === 'daily' ? 'daily calendar-day' : 'hourly') + ' roll-up. The visitor KPI is globally aggregated Unique IPs; Top paths, Top hostnames and Edge performance aren\u2019t available at this range.');
-    if (!d.series.length) notes.push('No HTTP traffic in the selected range for this zone.');
-    showWarn(notes.join('  '));
+    showWarn(notes(
+      d.range?.clamped &&
+        `Range limited to the most recent ${fmtDuration(d.range.effectiveSeconds)} (plan limit for this zone).`,
+      d.dataset && d.dataset !== 'adaptive' &&
+        `Long-range view uses Cloudflare’s ${d.dataset === 'daily' ? 'daily calendar-day' : 'hourly'} roll-up. The visitor KPI is globally aggregated Unique IPs; Top paths, Top hostnames and Edge performance aren’t available at this range.`,
+      !d.series.length && 'No HTTP traffic in the selected range for this zone.',
+      incompleteAccountsNote(),
+    ));
   } catch (e) {
     if (seq === loadSeq) { clearDashboard(); showError(e.message); }
   } finally { if (seq === loadSeq) $('#refresh').disabled = false; }
@@ -709,7 +720,8 @@ async function applyTabRangeAndLoad() {
   const zone = $('#zone').value;
   clearDashboard();
   $('#refresh').disabled = true;
-  $('#exportCsv').disabled = true;
+  state.wafLoading = true; // until the load that follows has finished
+  updateExportButton();
   if (!acc || !zone) return;
   if (tab === 'http') {
     const key = acc + '|' + zone;
@@ -737,79 +749,107 @@ function setTab(tab) {
   $('#view-http').hidden = !isHttp;
   // WAF-only header controls (action chips, filters, Clear/Export) make no sense on the HTTP tab.
   ['wafActions','filtersDetails','wafControls'].forEach(id => { const el = $('#'+id); if (el) el.style.display = isHttp ? 'none' : ''; });
-  showError(''); showWarn(''); $('#perf').textContent = '';
+  // Without a zone nothing is loaded, and the error still explains why the dashboard is empty.
+  if ($('#zone').value) showError('');
+  showWarn(''); $('#perf').textContent = '';
   applyTabRangeAndLoad();
 }
 
-async function init() {
+// ── CSV export ──────────────────────────────────────────────────────────────
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportCsv() {
+  const zone = $('#zone').value;
+  if (!zone || state.exporting) return;
+  state.exporting = true;
+  updateExportButton();
+  showError('');
   try {
-    const { accounts } = await api('/api/accounts');
-    if (!accounts.length) { showError('No accounts configured — set CFACC_<ID>_LABEL, _ACCOUNT, _TOKEN as Worker secrets.'); return; }
+    const r = await apiFetch('/api/export.csv?' + buildQuery());
+    const blob = await r.blob();
+    const filename = (r.headers.get('content-disposition') || '').match(/filename="?([^"]+)"?/i)?.[1];
+    saveBlob(blob, filename || 'waf-export.csv');
+    if (r.headers.get('x-truncated') === '1' && $('#zone').value === zone) {
+      const note = `The CSV export reached its ${fmtNum(r.headers.get('x-event-count'))}-row limit, so older rows are missing from the file.`;
+      const shown = $('#warn').textContent;
+      if (!shown.includes(note)) showWarn(notes(shown, note));
+    }
+  } catch (e) {
+    showError('Export failed: ' + e.message);
+  } finally {
+    state.exporting = false;
+    updateExportButton();
+  }
+}
+
+// ── Startup ─────────────────────────────────────────────────────────────────
+function clearFilters() {
+  state.actions.clear();
+  document.querySelectorAll('#actionChips .chip').forEach(c => {
+    c.classList.remove('active');
+    c.setAttribute('aria-pressed', 'false');
+  });
+  FILTER_INPUTS.forEach(id => { $('#'+id).value = ''; });
+  updateFiltersBadge();
+  load(false);
+}
+
+function bindControls() {
+  document.querySelectorAll('#actionChips .chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      const a = chip.dataset.action;
+      if (state.actions.has(a)) state.actions.delete(a); else state.actions.add(a);
+      chip.classList.toggle('active', state.actions.has(a));
+      chip.setAttribute('aria-pressed', String(state.actions.has(a)));
+    });
+  });
+  $('#refresh').addEventListener('click', loadActive);
+  $('#exportCsv').addEventListener('click', exportCsv);
+  $('#clearFilters').addEventListener('click', clearFilters);
+  $('#account').addEventListener('change', loadZones);
+  $('#zone').addEventListener('change', applyTabRangeAndLoad);
+  $('#range').addEventListener('change', () => {
+    ++rangeSeq;
+    state.rangeSel[state.tab] = $('#range').value;
+    clearDashboard();
+    loadActive();
+  });
+  const tabs = [...document.querySelectorAll('#tabs .tab')];
+  tabs.forEach((button, index) => {
+    button.addEventListener('click', () => setTab(button.dataset.tab));
+    button.addEventListener('keydown', event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const direction = event.key === 'ArrowRight' ? 1 : -1;
+      const next = tabs[(index + direction + tabs.length) % tabs.length];
+      setTab(next.dataset.tab);
+      next.focus();
+    });
+  });
+}
+
+async function init() {
+  // Bound before the first request, so that the tabs keep working even when the lookup fails.
+  bindControls();
+  try {
+    const { accounts, incomplete } = await api('/api/accounts');
+    state.incompleteAccounts = incomplete || [];
+    if (!accounts.length) {
+      showError(state.incompleteAccounts.length
+        ? `No usable account. ${incompleteAccountsNote()}`
+        : 'No accounts configured — set CFACC_<ID>_LABEL, _ACCOUNT, _TOKEN as Worker secrets.');
+      return;
+    }
     $('#account').innerHTML = accounts.map(a => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label)}</option>`).join('');
-    document.querySelectorAll('#actionChips .chip').forEach(chip => {
-      chip.addEventListener('click', () => {
-        const a = chip.dataset.action;
-        if (state.actions.has(a)) state.actions.delete(a); else state.actions.add(a);
-        chip.classList.toggle('active');
-        chip.setAttribute('aria-pressed', String(state.actions.has(a)));
-      });
-    });
-    $('#refresh').addEventListener('click', loadActive);
-    $('#exportCsv').addEventListener('click', async () => {
-      if (!$('#zone').value) return;
-      const btn = $('#exportCsv');
-      btn.disabled = true;
-      showError('');
-      try {
-        const r = await apiFetch('/api/export.csv?' + buildQuery());
-        const blob = await r.blob();
-        const cd = r.headers.get('content-disposition') || '';
-        const m = cd.match(/filename="?([^"]+)"?/i);
-        const filename = m ? m[1] : 'waf-export.csv';
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } catch (e) {
-        showError('Export failed: ' + e.message);
-      } finally {
-        btn.disabled = !$('#zone').value;
-      }
-    });
-    $('#clearFilters').addEventListener('click', () => {
-      state.actions.clear();
-      document.querySelectorAll('#actionChips .chip').forEach(c => {
-        c.classList.remove('active');
-        c.setAttribute('aria-pressed', 'false');
-      });
-      ['hostFilter','pathFilter','ruleFilter','countryFilter','asnFilter','uaFilter'].forEach(id => $('#'+id).value = '');
-      updateFiltersBadge();
-      load(false);
-    });
-    $('#account').addEventListener('change', loadZones);
-    $('#zone').addEventListener('change', applyTabRangeAndLoad);
-    $('#range').addEventListener('change', () => {
-      ++rangeSeq;
-      state.rangeSel[state.tab] = $('#range').value;
-      clearDashboard();
-      loadActive();
-    });
-    const tabs = [...document.querySelectorAll('#tabs .tab')];
-    tabs.forEach((button, index) => {
-      button.addEventListener('click', () => setTab(button.dataset.tab));
-      button.addEventListener('keydown', event => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-        event.preventDefault();
-        const direction = event.key === 'ArrowRight' ? 1 : -1;
-        const next = tabs[(index + direction + tabs.length) % tabs.length];
-        setTab(next.dataset.tab);
-        next.focus();
-      });
-    });
     await loadZones();
   } catch (e) { showError(e.message); }
 }

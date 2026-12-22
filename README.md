@@ -6,7 +6,7 @@ Fully functional on the **Free tier**. WAF and HTTP range options are derived fr
 The UI has two tabs that share the account / zone / time-range selectors:
 
 - **🛡 WAF** — firewall / security event rows. Cloudflare may adaptively sample this raw event log, so the UI labels these counts as sampled rows rather than estimated totals.
-- **📊 HTTP Traffic** — zone-wide HTTP analytics: requests, data transfer, visits, status codes, cache ratio, top countries / hostnames / paths, content types, HTTP versions, and edge/origin performance (TTFB & origin response time). Numbers are scoped to `requestSource: eyeball` so they line up with Cloudflare's own HTTP Traffic dashboard. Three datasets back it automatically by how wide the range is, the same way the Cloudflare dashboard switches resolution: short ranges (~24 h) use **`httpRequestsAdaptiveGroups`** (fine-grained, every breakdown; works on the Free plan, no Pro+); mid ranges (~3 d) switch to the hourly **`httpRequests1hGroups`** roll-up; long ranges (up to ~30 d) use the daily **`httpRequests1dGroups`** roll-up (retained longest). Daily queries use the requested number of calendar-day buckets. At roll-up ranges the visitor KPI changes to one globally aggregated **Unique IPs** value, while per-path / per-hostname / performance panels hide because that data only exists in the fine-grained dataset.
+- **📊 HTTP Traffic** — zone-wide HTTP analytics: requests, data transfer, visits, status codes, cache ratio, top countries / hostnames / paths, content types, HTTP versions, and edge/origin performance (TTFB & origin response time). Numbers are scoped to `requestSource: eyeball` so they line up with Cloudflare's own HTTP Traffic dashboard. Three datasets back it automatically by how wide the range is, the same way the Cloudflare dashboard switches resolution: short ranges (~24 h) use **`httpRequestsAdaptiveGroups`** (fine-grained, every breakdown; works on the Free plan, no Pro+); mid ranges (~3 d) switch to the hourly **`httpRequests1hGroups`** roll-up; long ranges (up to ~30 d) use the daily **`httpRequests1dGroups`** roll-up (retained longest). Daily queries use the requested number of calendar-day buckets; hourly roll-up queries start at the first full hour of the range. At roll-up ranges the visitor KPI changes to one globally aggregated **Unique IPs** value, while per-path / per-hostname / performance panels hide because that data only exists in the fine-grained dataset.
 
 ## Features
 
@@ -15,16 +15,16 @@ The UI has two tabs that share the account / zone / time-range selectors:
 - Filtering by:
   - **action** (chips: `block`, `managed_challenge`, `jschallenge`, `challenge`, `allow`, `log`, `skip`)
   - **hostname** (e.g. `www.example.com`)
-   - **path** (exact values, one per line, so paths containing commas remain representable)
+  - **path** (exact values, one per line, so paths containing commas remain representable)
   - **Rule ID** (firewall rule UUID, comma-separated)
   - **country** (ISO2 codes: `US,DE,RU,...`)
   - **ASN** (AS numbers, comma-separated: `13335,15169`)
-   - **User-Agent** (exact values, one per line, including values that contain commas)
+  - **User-Agent** (exact values, one per line, including values that contain commas)
 - Country filters are case-insensitive; ASN filters accept the `AS` prefix and `0` for unknown ASNs. Table and chart selections use the same normalized values as API requests.
 - Time range (WAF tab): options up to the zone's `firewallEventsAdaptive` limit (24 h Free/Pro, 3 d Business, up to 30 d Enterprise)
 - **KPI cards**: sampled rows / blocked / challenge / allow+log
 - **Charts**:
-   - Stacked time series (sampled rows per hour, colour-coded by action, including empty hours)
+  - Stacked time series (sampled rows per hour, colour-coded by action, including empty hours)
   - Doughnut by action
   - Top 15 countries (horizontal bar)
   - Top 15 hostnames
@@ -34,7 +34,7 @@ The UI has two tabs that share the account / zone / time-range selectors:
   - Top 50 paths *(click = filter on Path)*
   - Top 50 ASNs *(click = filter on ASN)*
   - Top 50 user agents *(click = filter on UA)*
-  - Latest ~500 events (time, action, IP, ASN, country, host, path, method, rule, ray ID)
+  - Latest 500 matching events, with the number of all matching rows (time, action, IP, ASN, country, host, path, method, rule, ray ID)
 - **Clear filters** — single button that clears all chips and inputs
 - **CSV export** — downloads the returned sampled event rows for the current filters (up to 10 000 rows, UTF-8 + BOM, opens directly in Excel)
 
@@ -52,7 +52,7 @@ The UI has two tabs that share the account / zone / time-range selectors:
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/accounts` | List of configured accounts (only `id` + `label`, never a token) |
+| `GET /api/accounts` | List of configured accounts (only `id` + `label`, never a token), plus the IDs of `incomplete` accounts that miss a secret |
 | `GET /api/zones?account=<id>` | List of zones for the given account |
 | `GET /api/stats?account=<id>&zone=<id>&...filters` | WAF aggregations + latest 500 events (everything in a single request) |
 | `GET /api/http-stats?account=<id>&zone=<id>&since=&until=` | HTTP traffic + edge performance aggregations (server-side grouped; `httpRequestsAdaptiveGroups` for short ranges, hourly/daily roll-up for longer ones) |
@@ -67,7 +67,7 @@ The Cloudflare `firewallEventsAdaptiveGroups` dataset (server-side aggregation) 
 
 The API therefore reports `sampledRows`, `matchedSampledRows`, and `sampling.rowLimitReached`; it never presents row counts as estimated event totals. Sampling can occur even below 10 000 rows. Narrower ranges reduce sampling, but only Logpush/raw Enterprise logs can guarantee every event. If the per-zone Settings lookup is temporarily unavailable, the requested WAF interval is sent unchanged and marked with `range.limitSource: "fallback"`; it is never silently shortened to a guessed limit.
 
-WAF and HTTP responses include `range.effectiveSince` and `range.effectiveUntil`, which anchor the charts to the actual queried interval. Traffic charts include empty time buckets; missing performance measurements remain gaps, not zero-millisecond timings. HTTP selection tolerates up to 60 seconds of retention-boundary drift before choosing a coarser dataset, while still clamping the actual query to the dataset's retention and duration limits.
+WAF and HTTP responses include `range.effectiveSince` and `range.effectiveUntil`, which anchor the charts to the actual queried interval. Traffic charts include empty time buckets; missing performance measurements remain gaps, not zero-millisecond timings. A range of exactly the retention limit is always slightly too old by the time the Worker evaluates it. Up to 60 seconds of this drift neither selects a coarser HTTP dataset nor sets `range.clamped`, but the actual query is still cut to the dataset's retention and duration limits.
 
 ### Drill-down facets + caching
 
@@ -76,7 +76,7 @@ The filters `country / host / path / rule / asn / ua` are **facet-style multi-se
 - The active item is highlighted, the others stay visible (greyed out) — classic faceted-search UX.
 - The Worker applies these filters in JS, not in the GraphQL query. CF is only asked about `action + source + zone + datetime`.
 
-The outer WAF fetch and HTTP statistics use the Worker Cache API on a best-effort basis (TTL 5 min). Keys include the actual account ID, a SHA-256 fingerprint of the account ID and API token, and the exact normalized time bounds; WAF keys also include action, source and row limit. Raw tokens are never stored in cache keys. Account reassignment or token rotation therefore cannot reuse the previous configuration's data or dataset settings.
+The outer WAF fetch and HTTP statistics use the Worker Cache API on a best-effort basis (TTL 5 min). Keys include the actual account ID, a SHA-256 fingerprint of the account ID and API token, and the exact normalized time bounds that were requested; WAF keys also include action, source and row limit. The effective range is stored with the data, so a facet toggle reuses the snapshot even when the range is clamped to a moving retention limit. Raw tokens are never stored in cache keys. Account reassignment or token rotation therefore cannot reuse the previous configuration's data or dataset settings.
 
 Facet toggles and CSV export reuse the current time snapshot. **Load** starts a fresh snapshot. Every zone-scoped request, including a cache hit, still verifies zone ownership through the Cloudflare REST API. Cache read, parsing or write failures fall back to uncached data (`BYPASS`) instead of failing the request. Changing accounts or zones clears old results immediately, including when the new account has no zones or its lookup fails.
 
@@ -96,7 +96,7 @@ For **each CF account** create THREE secrets:
 | `CFACC_<ID>_ACCOUNT` | Cloudflare Account ID (32 hex chars) | `00000000000000000000000000000000` |
 | `CFACC_<ID>_TOKEN` | Cloudflare API token (read-only, see below) | `cf_xxx...` |
 
-`<ID>` is any short identifier (`PERSONAL`, `ACME`, `NOVA`, …). It appears in the URL as `?account=<id>`. The Worker normalises it to lowercase internally.
+`<ID>` is any short identifier (`PERSONAL`, `ACME`, `NOVA`, …). It appears in the URL as `?account=<id>`, where upper and lower case are equivalent.
 
 **Adding a new account** = create three new secrets. Nothing existing changes, you do not need to know the older tokens.
 **Token rotation** = overwrite just `CFACC_<ID>_TOKEN`.
@@ -231,11 +231,11 @@ Keep both disabled to avoid an alternative entry point without the custom hostna
 ## Security notes
 
 - Tokens have read-only permissions — even a leaked secret cannot change anything in the CF accounts
-- The frontend never receives a token — `GET /api/accounts` returns only `id` + `label`
+- The frontend never receives a token — `GET /api/accounts` returns only IDs and labels
 - The Worker must sit behind Cloudflare Access, and its API also [requires a valid Access JWT](#required-api-jwt-verification)
 - All assets are served with a strict per-response `Content-Security-Policy` (`script-src 'self' 'nonce-…'`, `frame-ancestors 'none'`, …) plus `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy` and `Permissions-Policy`. Browser smoke tests serve the dashboard under the same headers, so a CSP violation fails CI. Application scripts are self-hosted. Cloudflare Bot JavaScript Detections parses the nonce and adds it to its dynamically injected snippet, without enabling general `'unsafe-inline'`
-- CSV export escapes formula-trigger characters (`= + - @`) to prevent CSV/Excel formula injection, and the download filename is sanitised
-- Upstream REST, GraphQL and Access signing-key requests have a hard timeout covering both response headers and JSON body consumption; a timed-out required request returns `504`. Cloudflare API errors are returned as `502` with Cloudflare's message (`429` when Cloudflare rate-limits), and a zone the token cannot read returns `404`. The API accepts only `GET`/`HEAD`
+- CSV export escapes formula-trigger characters (`= + - @`, tab and line breaks) to prevent CSV/Excel formula injection, and the download filename is sanitised
+- Upstream REST, GraphQL and Access signing-key requests have a hard timeout covering both response headers and JSON body consumption; a timed-out required request returns `504` and a failed connection `502`. Cloudflare API errors are returned as `502` with Cloudflare's message (`429` when Cloudflare rate-limits), and a zone the token cannot read returns `404`. The API accepts only `GET`/`HEAD`
 - `.dev.vars` is listed in [.gitignore](.gitignore)
 
 ## Possible extensions
